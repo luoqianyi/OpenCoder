@@ -18,10 +18,11 @@ __pycache__/
 .pytest_cache/
 .vite/
 
-# ---- 离线部署包（体积大，单独分发）----
+
+# ---- 离线部署包（postgres 镜像 tar 与桌面端 exe 体积超 100MB，走 GitHub Releases 单独分发）----
 *.tar
+!opencode-admin-*.tar
 opencode-desktop-win-x64.exe
-vendor/
 
 # ---- 文档与临时文件 ----
 *.docx
