@@ -1,0 +1,11 @@
+frontend/node_modules
+frontend/dist
+data
+tests
+deploy
+**/__pycache__
+*.pyc
+*.docx
+opencode-desktop-win-x64.exe
+.env
+.git

@@ -1,0 +1,938 @@
+import json
+
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from sqlalchemy.orm import Session
+
+from ..audit import audit, available_models, config_version, get_settings
+from ..config import EXE_PATH, REG_TOKEN_DAYS
+from ..deps import get_client_ip, get_current_user, get_db
+from ..models import Device, User
+from ..security import create_reg_token, decode_token, sha256_hex
+from .devices import _gateway_url
+
+router = APIRouter(prefix="/api/desktop", tags=["desktop"])
+log = logging.getLogger("opencode-admin.desktop")
+CHUNK_SIZE = 256 * 1024
+
+
+@router.get("/info")
+def info(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    settings = get_settings(db)
+    return {
+        "gateway_url": f"{_gateway_url(request, db)}/gateway/v1",
+        "exe_available": EXE_PATH.is_file(),
+        "exe_size": EXE_PATH.stat().st_size if EXE_PATH.is_file() else 0,
+        "models": available_models(settings),
+        "upstream_configured": bool(settings.get("upstream_base_url")
+                                    or settings.get("upstreams")),
+        "reg_token_days": REG_TOKEN_DAYS,
+    }
+
+
+@router.get("/download")
+def download_exe(request: Request, user: User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    if not EXE_PATH.is_file():
+        raise HTTPException(status_code=404, detail="安装包未就绪：请将 opencode-desktop-win-x64.exe 放入服务端 data 目录")
+    audit(db, user=user, action="EXE_DOWNLOAD", detail="下载 OpenCode 桌面版安装包",
+          ip=get_client_ip(request))
+    return FileResponse(EXE_PATH, filename="opencode-desktop-win-x64.exe",
+                        media_type="application/octet-stream")
+
+
+@router.get("/package")
+def download_package(token: str, request: Request, db: Session = Depends(get_db)):
+    """一键安装脚本下载安装包：用注册码鉴权（脚本内不保存会话令牌）。带进度日志。"""
+    ip = get_client_ip(request)
+    payload = decode_token(token)
+    if not payload or payload.get("purpose") != "device_register":
+        log.warning("安装包下载被拒绝: 注册码无效 ip=%s", ip)
+        raise HTTPException(status_code=401, detail="注册码无效或已过期，请重新下载安装脚本")
+    user = db.get(User, int(payload["sub"]))
+    if not user or user.status != "active":
+        log.warning("安装包下载被拒绝: 账号不可用 ip=%s", ip)
+        raise HTTPException(status_code=403, detail="账号不可用")
+    if not EXE_PATH.is_file():
+        log.error("安装包下载失败: 安装包不存在 path=%s", EXE_PATH)
+        raise HTTPException(status_code=404, detail="安装包未就绪：请将 opencode-desktop-win-x64.exe 放入服务端 data 目录")
+    audit(db, user=user, action="EXE_DOWNLOAD", detail="一键安装脚本下载桌面端安装包", ip=ip)
+
+    total = EXE_PATH.stat().st_size
+    log.info("安装包下载开始: user=%s ip=%s 大小=%.1fMB", user.username, ip, total / 1048576)
+
+    def iter_file():
+        sent = 0
+        step = max(1, total // 10)
+        mark = step
+        try:
+            with EXE_PATH.open("rb") as f:
+                while True:
+                    chunk = f.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    yield chunk
+                    if sent >= mark:
+                        log.info("安装包下载进度: user=%s ip=%s %.0f%% (%d/%d)",
+                                 user.username, ip, sent * 100 / total, sent, total)
+                        mark += step
+            log.info("安装包下载完成: user=%s ip=%s 已发送=%d", user.username, ip, sent)
+        except GeneratorExit:
+            log.warning("安装包下载中断: user=%s ip=%s 已发送=%d/%d（客户端断开）",
+                        user.username, ip, sent, total)
+            raise
+        except Exception as exc:
+            log.warning("安装包下载中断: user=%s ip=%s 已发送=%d/%d 错误=%s",
+                        user.username, ip, sent, total, exc)
+            raise
+
+    return StreamingResponse(
+        iter_file(),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Length": str(total),
+            "Content-Disposition": 'attachment; filename="opencode-desktop-win-x64.exe"',
+        },
+    )
+
+
+def _auth_device(request: Request, db: Session) -> Device | None:
+    auth = request.headers.get("authorization") or ""
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not token:
+        return None
+    return db.query(Device).filter(Device.token_hash == sha256_hex(token),
+                                   Device.status == "active").first()
+
+
+@router.get("/client-config")
+def client_config(request: Request, db: Session = Depends(get_db)):
+    """客户端配置同步：设备令牌鉴权，返回带版本号的配置（提示词/Skills/MCP/模型）。"""
+    d = _auth_device(request, db)
+    if not d:
+        raise HTTPException(status_code=401, detail="设备令牌无效")
+    user = db.get(User, d.user_id)
+    if not user or user.status != "active":
+        raise HTTPException(status_code=403, detail="账号不可用")
+    settings = get_settings(db)
+    gw = _gateway_url(request, db)
+    models = available_models(settings)
+    config = {"provider": {"iwk": {"models": {m["id"]: {"name": m["name"]} for m in models}}}}
+    if models:
+        config["model"] = f"iwk/{models[0]['id']}"
+    payload = {
+        "version": config_version(settings),
+        "gateway_url": f"{gw}/gateway/v1",
+        "config": config,
+        "models": models,
+        "prompt": settings.get("system_prompt", ""),
+        "skills": settings.get("skills", []),
+        "mcps": settings.get("mcps", []),
+    }
+    # 显式 charset，确保 PowerShell 5.1 Invoke-RestMethod 正确解码中文
+    return Response(content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    media_type="application/json; charset=utf-8")
+
+
+@router.get("/reg-token")
+def reg_token(user: User = Depends(get_current_user)):
+    return {"token": create_reg_token(user.id), "expires_in_days": REG_TOKEN_DAYS}
+
+
+PS_TEMPLATE = r'''#PS:BEGIN
+# ============================================================
+#  OpenCode 桌面端 一键安装并纳管脚本（由管理端自动生成）
+#  流程：注册设备 -> 写入网关配置 -> 下载并静默安装 -> 纳管校验 -> 启动
+# ============================================================
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+# 内网环境不走系统代理，避免请求被代理拦截
+try { [System.Net.WebRequest]::DefaultWebProxy = $null } catch {}
+# 非交互终端（如 Git Bash / 重定向）下 Read-Host 可能抛错，这里兜底
+function Wait-Key {
+  try { Read-Host '按回车键退出' | Out-Null } catch { Start-Sleep -Seconds 3 }
+}
+
+$GatewayUrl = '__GATEWAY__'.Trim().Trim("'").Trim('"').Trim('`').TrimEnd('/')
+$RegToken   = '__REGTOKEN__'.Trim()
+
+Write-Host ''
+Write-Host '=== OpenCode 一键安装与纳管 ===' -ForegroundColor Cyan
+Write-Host ("管理端地址: " + $GatewayUrl)
+Write-Host ("主机名: " + $env:COMPUTERNAME)
+
+# 获取本机内网 IPv4
+$ip = $null
+try {
+  $ip = (Get-NetIPAddress -AddressFamily IPv4 |
+         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+         Sort-Object InterfaceMetric -ErrorAction SilentlyContinue |
+         Select-Object -First 1).IPAddress
+} catch {}
+if (-not $ip) {
+  try {
+    $ip = ([System.Net.Dns]::GetHostAddresses($env:COMPUTERNAME) |
+           Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString
+  } catch {}
+}
+Write-Host ("本机IP: " + $ip)
+
+# 1. 注册设备，获取设备令牌与配置
+# 若地址是 http:// 会先尝试 https://，避免 HTTPS 网关的 301 跳转把 POST 变成 GET（表现为 404）
+$bases = @($GatewayUrl)
+if ($GatewayUrl -match '^http://') { $bases += ($GatewayUrl -replace '^http://', 'https://') }
+$body = @{ reg_token = $RegToken; hostname = $env:COMPUTERNAME; ip = "$ip" } | ConvertTo-Json
+$resp = $null
+$errs = @()
+foreach ($base in $bases) {
+  try {
+    $resp = Invoke-RestMethod -Uri "$base/api/devices/register" -Method Post `
+             -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) `
+             -ContentType 'application/json; charset=utf-8' -TimeoutSec 30
+    $GatewayUrl = $base
+    break
+  } catch {
+    $msg = $_.Exception.Message
+    try {
+      if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+        $j = $_.ErrorDetails.Message | ConvertFrom-Json
+        if ($j.detail) { $msg = [string]$j.detail }
+      }
+    } catch {}
+    if ($errs -notcontains $msg) { $errs += $msg }
+  }
+}
+if (-not $resp) {
+  Write-Host ('注册失败: ' + ($errs -join ' | ')) -ForegroundColor Red
+  Write-Host '请确认注册码未过期（可在管理端重新下载脚本），且本机能访问管理端地址。'
+  Wait-Key
+  exit 1
+}
+
+# 2. 写入 opencode.json（合并已有配置，保留其他 provider）
+$cfgDir = Join-Path $env:USERPROFILE '.config\opencode'
+$cfgPath = Join-Path $cfgDir 'opencode.json'
+New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+
+$cfg = $null
+if (Test-Path $cfgPath) {
+  try {
+    $raw = Get-Content $cfgPath -Raw -Encoding UTF8
+    $cfg = $raw | ConvertFrom-Json
+    Copy-Item $cfgPath "$cfgPath.bak-$(Get-Date -Format 'yyyyMMddHHmmss')" -Force
+    Write-Host '已备份原有 opencode.json'
+  } catch {
+    Write-Host '原有 opencode.json 解析失败，将覆盖（已备份损坏文件）' -ForegroundColor Yellow
+    Copy-Item $cfgPath "$cfgPath.bak-$(Get-Date -Format 'yyyyMMddHHmmss')" -Force
+    $cfg = $null
+  }
+}
+if (-not $cfg) { $cfg = New-Object PSObject }
+
+$provider = $resp.config.provider.iwk
+if ($cfg.PSObject.Properties['provider'] -and $cfg.provider) {
+  if ($cfg.provider.PSObject.Properties['iwk']) { $cfg.provider.iwk = $provider }
+  else { $cfg.provider | Add-Member -MemberType NoteProperty -Name 'iwk' -Value $provider }
+} else {
+  $cfg | Add-Member -MemberType NoteProperty -Name 'provider' -Value (
+    New-Object PSObject -Property @{ iwk = $provider })
+}
+if ($resp.config.PSObject.Properties['model']) {
+  if ($cfg.PSObject.Properties['model']) { $cfg.model = $resp.config.model }
+  else { $cfg | Add-Member -MemberType NoteProperty -Name 'model' -Value $resp.config.model }
+}
+
+# 2.1 下发系统提示词（写入 AGENTS.md，并加入 instructions）
+$promptText = ''
+if ($resp.PSObject.Properties['prompt'] -and $resp.prompt) { $promptText = [string]$resp.prompt }
+if ($promptText.Trim().Length -gt 0) {
+  $promptPath = Join-Path $cfgDir 'AGENTS.md'
+  [System.IO.File]::WriteAllText($promptPath, $promptText, (New-Object System.Text.UTF8Encoding($false)))
+  $inst = @()
+  if ($cfg.PSObject.Properties['instructions'] -and $cfg.instructions) {
+    if ($cfg.instructions -is [System.Array]) { $inst = @($cfg.instructions) }
+    else { $inst = @([string]$cfg.instructions) }
+  }
+  if ($inst -notcontains $promptPath) { $inst += $promptPath }
+  if ($cfg.PSObject.Properties['instructions']) { $cfg.instructions = $inst }
+  else { $cfg | Add-Member -MemberType NoteProperty -Name 'instructions' -Value $inst }
+  Write-Host ('系统提示词已下发: ' + $promptPath)
+}
+
+# 2.2 下发 Skills（skills/<name>/SKILL.md，并登记到 skills 路径列表）
+$skillPaths = @()
+$skillsRoot = Join-Path $cfgDir 'skills'
+foreach ($s in @($resp.skills)) {
+  if (-not $s -or -not $s.name) { continue }
+  $sdir = Join-Path $skillsRoot ([string]$s.name)
+  New-Item -ItemType Directory -Force -Path $sdir | Out-Null
+  $skillDoc = "---`nname: " + $s.name + "`ndescription: " + $s.description + "`n---`n`n" + $s.content
+  [System.IO.File]::WriteAllText((Join-Path $sdir 'SKILL.md'), $skillDoc, (New-Object System.Text.UTF8Encoding($false)))
+  $skillPaths += (($sdir -replace '\\', '/'))
+  Write-Host ('Skill 已下发: ' + $s.name)
+}
+if ($skillPaths.Count -gt 0) {
+  if ($cfg.PSObject.Properties['skills'] -and ($cfg.skills -is [System.Array])) {
+    $merged = @($cfg.skills)
+    foreach ($p in $skillPaths) { if ($merged -notcontains $p) { $merged += $p } }
+    $cfg.skills = $merged
+  } elseif ($cfg.PSObject.Properties['skills'] -and $cfg.skills -and $cfg.skills.PSObject.Properties['paths']) {
+    $merged = @($cfg.skills.paths)
+    foreach ($p in $skillPaths) { if ($merged -notcontains $p) { $merged += $p } }
+    $cfg.skills.paths = $merged
+  } else {
+    if ($cfg.PSObject.Properties['skills']) { $cfg.skills = $skillPaths }
+    else { $cfg | Add-Member -MemberType NoteProperty -Name 'skills' -Value $skillPaths }
+  }
+}
+
+# 2.3 下发 MCP（合并进 mcp.servers，同名覆盖）
+foreach ($m in @($resp.mcps)) {
+  if (-not $m -or -not $m.name) { continue }
+  if (-not $cfg.PSObject.Properties['mcp'] -or -not $cfg.mcp) {
+    $cfg | Add-Member -MemberType NoteProperty -Name 'mcp' -Value (New-Object PSObject) -Force
+  }
+  if (-not $cfg.mcp.PSObject.Properties['servers'] -or -not $cfg.mcp.servers) {
+    $cfg.mcp | Add-Member -MemberType NoteProperty -Name 'servers' -Value (New-Object PSObject) -Force
+  }
+  $cfg.mcp.servers | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
+  Write-Host ('MCP 已下发: ' + $m.name)
+}
+
+$cfgJson = $cfg | ConvertTo-Json -Depth 20
+# 无 BOM UTF-8 写入（BOM 可能导致 opencode 解析失败）
+[System.IO.File]::WriteAllText($cfgPath, $cfgJson, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host ''
+Write-Host ('配置已写入: ' + $cfgPath) -ForegroundColor Green
+
+# 2.4 配置自动同步（计划任务 / 开机启动，配置变更后自动写回本地）
+$syncDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
+New-Item -ItemType Directory -Force -Path $syncDir | Out-Null
+$syncPath = Join-Path $syncDir 'sync.ps1'
+$syncScript = @'
+param([switch]$Loop)
+$ErrorActionPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+try { [System.Net.WebRequest]::DefaultWebProxy = $null } catch {}
+function Sync-Once {
+  $cfgPath = Join-Path $env:USERPROFILE '.config\opencode\opencode.json'
+  if (-not (Test-Path $cfgPath)) { return }
+  $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not $cfg.provider -or -not $cfg.provider.iwk -or -not $cfg.provider.iwk.options) { return }
+  $opt = $cfg.provider.iwk.options
+  $token = [string]$opt.apiKey
+  $base = ([string]$opt.baseURL) -replace '/gateway/v1/?$', ''
+  if (-not $token -or -not $base) { return }
+  $stateDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
+  New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+  $verPath = Join-Path $stateDir 'version.txt'
+  $remote = Invoke-RestMethod -Uri ($base + '/api/desktop/client-config') `
+            -Headers @{ Authorization = ('Bearer ' + $token) } -TimeoutSec 20
+  $old = ''
+  if (Test-Path $verPath) { $old = ((Get-Content $verPath -Raw) + '').Trim() }
+  if ($remote.version -eq $old) { return }
+
+  $cfgDir = Split-Path $cfgPath -Parent
+  Copy-Item $cfgPath ($cfgPath + '.bak-' + (Get-Date -Format 'yyyyMMddHHmmss')) -Force
+
+  if ($remote.config -and $remote.config.provider -and $remote.config.provider.iwk) {
+    # 本地配置可能缺少 models/model 属性，直接赋值会抛异常，统一用 Add-Member -Force
+    $cfg.provider.iwk | Add-Member -MemberType NoteProperty -Name 'models' `
+      -Value $remote.config.provider.iwk.models -Force
+    if ($remote.config.model) {
+      $cfg | Add-Member -MemberType NoteProperty -Name 'model' -Value $remote.config.model -Force
+    }
+  }
+
+  $promptText = ''
+  if ($remote.prompt) { $promptText = [string]$remote.prompt }
+  if ($promptText.Trim().Length -gt 0) {
+    $promptPath = Join-Path $cfgDir 'AGENTS.md'
+    [System.IO.File]::WriteAllText($promptPath, $promptText, (New-Object System.Text.UTF8Encoding($false)))
+    $inst = @()
+    if ($cfg.instructions) {
+      if ($cfg.instructions -is [System.Array]) { $inst = @($cfg.instructions) }
+      else { $inst = @([string]$cfg.instructions) }
+    }
+    if ($inst -notcontains $promptPath) { $inst += $promptPath }
+    $cfg | Add-Member -MemberType NoteProperty -Name 'instructions' -Value $inst -Force
+  }
+
+  $skillPaths = @()
+  foreach ($s in @($remote.skills)) {
+    if (-not $s -or -not $s.name) { continue }
+    $sdir = Join-Path (Join-Path $cfgDir 'skills') ([string]$s.name)
+    New-Item -ItemType Directory -Force -Path $sdir | Out-Null
+    $doc = "---`nname: " + $s.name + "`ndescription: " + $s.description + "`n---`n`n" + $s.content
+    [System.IO.File]::WriteAllText((Join-Path $sdir 'SKILL.md'), $doc,
+                                   (New-Object System.Text.UTF8Encoding($false)))
+    $skillPaths += ($sdir -replace '\\', '/')
+  }
+  if ($skillPaths.Count -gt 0) {
+    if ($cfg.skills -is [System.Array]) {
+      $merged = @($cfg.skills)
+      foreach ($p in $skillPaths) { if ($merged -notcontains $p) { $merged += $p } }
+      $cfg.skills = $merged
+    } elseif ($cfg.skills -and $cfg.skills.PSObject.Properties['paths']) {
+      $merged = @($cfg.skills.paths)
+      foreach ($p in $skillPaths) { if ($merged -notcontains $p) { $merged += $p } }
+      $cfg.skills.paths = $merged
+    } else {
+      $cfg | Add-Member -MemberType NoteProperty -Name 'skills' -Value $skillPaths -Force
+    }
+  }
+
+  foreach ($m in @($remote.mcps)) {
+    if (-not $m -or -not $m.name) { continue }
+    if (-not $cfg.mcp) {
+      $cfg | Add-Member -MemberType NoteProperty -Name 'mcp' -Value (New-Object PSObject) -Force
+    }
+    if (-not $cfg.mcp.servers) {
+      $cfg.mcp | Add-Member -MemberType NoteProperty -Name 'servers' -Value (New-Object PSObject) -Force
+    }
+    $cfg.mcp.servers | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
+  }
+
+  [System.IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 20),
+                                 (New-Object System.Text.UTF8Encoding($false)))
+  [System.IO.File]::WriteAllText($verPath, [string]$remote.version,
+                                 (New-Object System.Text.UTF8Encoding($false)))
+  Write-Host ('配置已同步: ' + $remote.version)
+}
+function Write-SyncLog([string]$msg) {
+  try {
+    $stateDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    Add-Content -Path (Join-Path $stateDir 'sync.log') `
+      -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8
+  } catch {}
+}
+if ($Loop) {
+  while ($true) {
+    try { Sync-Once } catch { Write-SyncLog ('同步失败: ' + $_.Exception.Message) }
+    Start-Sleep -Seconds 600
+  }
+} else {
+  try { Sync-Once } catch { Write-SyncLog ('同步失败: ' + $_.Exception.Message) }
+}
+'@
+[System.IO.File]::WriteAllText($syncPath, $syncScript, (New-Object System.Text.UTF8Encoding($true)))
+
+if ($env:OC_SKIP_SYNC_TASK -eq '1') {
+  Write-Host '测试模式：已跳过注册自动同步任务'
+} else {
+  $taskCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $syncPath + '"'
+  $scheduled = $false
+  try {
+    schtasks /Create /F /SC MINUTE /MO 10 /TN 'OpenCodeConfigSync' /TR $taskCmd 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      schtasks /Create /F /SC ONLOGON /TN 'OpenCodeConfigSyncLogon' /TR $taskCmd 2>$null | Out-Null
+      $scheduled = $true
+    }
+  } catch { $scheduled = $false }
+  if ($scheduled) {
+    Write-Host '已注册计划任务：登录时 + 每 10 分钟自动同步配置'
+  } else {
+    $startup = [Environment]::GetFolderPath('Startup')
+    $vbs = Join-Path $startup 'OpenCodeConfigSync.vbs'
+    $vbsContent = 'Set s = CreateObject("WScript.Shell")' + "`r`n" +
+      's.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""' + $syncPath + '"" -Loop", 0, False'
+    [System.IO.File]::WriteAllText($vbs, $vbsContent, [System.Text.Encoding]::ASCII)
+    try { Start-Process -FilePath 'wscript.exe' -ArgumentList @($vbs) -WindowStyle Hidden } catch {}
+    Write-Host '计划任务不可用，已改为登录时启动后台同步（每 10 分钟）' -ForegroundColor Yellow
+  }
+  try { & powershell -NoProfile -ExecutionPolicy Bypass -File $syncPath } catch {}
+}
+
+# 3. 下载并静默安装 OpenCode 桌面端（安装完成即已纳管）
+function Find-OpenCodeApp {
+  $roots = @()
+  if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Programs') }
+  if ($env:ProgramFiles) { $roots += $env:ProgramFiles }
+  if (${env:ProgramFiles(x86)}) { $roots += ${env:ProgramFiles(x86)} }
+  foreach ($root in $roots) {
+    try {
+      if (-not (Test-Path $root)) { continue }
+      $direct = Join-Path $root 'OpenCode.exe'
+      if (Test-Path $direct) { return $direct }
+      # 手工限制两层子目录，兼容 PowerShell 5.1（不支持 -Depth）
+      foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+        $c1 = Join-Path $dir.FullName 'OpenCode.exe'
+        if (Test-Path $c1) { return $c1 }
+        foreach ($sub in @($dir | Get-ChildItem -Directory -ErrorAction SilentlyContinue)) {
+          $c2 = Join-Path $sub.FullName 'OpenCode.exe'
+          if (Test-Path $c2) { return $c2 }
+        }
+      }
+    } catch {}
+  }
+  $keys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  )
+  foreach ($key in $keys) {
+    try {
+      $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -match 'OpenCode' -and $_.InstallLocation }
+      foreach ($app in $apps) {
+        $candidate = Join-Path $app.InstallLocation 'OpenCode.exe'
+        if (Test-Path $candidate) { return $candidate }
+      }
+    } catch {}
+  }
+  return $null
+}
+
+$appExe = Find-OpenCodeApp
+if ($appExe) {
+  Write-Host ('检测到已安装: ' + $appExe)
+} elseif ($env:OC_SKIP_INSTALL -eq '1') {
+  Write-Host '已按 OC_SKIP_INSTALL=1 跳过安装包下载与安装。' -ForegroundColor Yellow
+} else {
+  $installer = Join-Path $env:TEMP 'opencode-desktop-win-x64.exe'
+  $partial   = "$installer.part"
+  $needDownload = $true
+  if ((Test-Path $installer) -and ((Get-Item $installer).Length -gt 100MB)) {
+    $needDownload = $false
+    Write-Host '复用本机已下载的安装包（如需重新下载，删除该文件后重跑）。'
+  }
+  if ($needDownload) {
+    $url = "$GatewayUrl/api/desktop/package?token=$RegToken"
+    Write-Host ('正在下载 OpenCode 桌面端安装包（约 __SIZE_MB__ MB，请保持网络连通）...') -ForegroundColor Cyan
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    try {
+      if (Test-Path $partial) { Remove-Item $partial -Force }
+      $req = [System.Net.HttpWebRequest]::Create($url)
+      $req.Proxy = $null
+      $req.Timeout = 60000
+      $req.ReadWriteTimeout = 60000
+      $resp = $req.GetResponse()
+      try {
+        $total = $resp.ContentLength
+        $in = $resp.GetResponseStream()
+        $out = [System.IO.File]::Create($partial)
+        try {
+          $buf = New-Object byte[] 262144
+          $got = 0
+          $lastPct = -1
+          $lastTick = Get-Date
+          while (($read = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+            $out.Write($buf, 0, $read)
+            $got += $read
+            if ($total -gt 0) {
+              $pct = [int](($got * 100) / $total)
+              if ($pct -ne $lastPct) {
+                $lastPct = $pct
+                Write-Host ("`r下载进度: {0,3}%  {1:N1} MB / {2:N1} MB" -f $pct, ($got / 1MB), ($total / 1MB)) -NoNewline
+              }
+            } else {
+              $now = Get-Date
+              if (($now - $lastTick).TotalSeconds -ge 1) {
+                $lastTick = $now
+                Write-Host ("`r已下载: {0:N1} MB" -f ($got / 1MB)) -NoNewline
+              }
+            }
+          }
+          Write-Host ''
+        } finally {
+          $out.Close()
+          $in.Close()
+        }
+      } finally {
+        $resp.Close()
+      }
+      Move-Item $partial $installer -Force
+      Write-Host ('安装包下载完成（' + [math]::Round((Get-Item $installer).Length / 1MB, 1) + ' MB）。') -ForegroundColor Green
+    } catch {
+      if (Test-Path $partial) { Remove-Item $partial -Force -ErrorAction SilentlyContinue }
+      Write-Host ('安装包下载失败: ' + $_.Exception.Message) -ForegroundColor Red
+      Write-Host '请确认本机能访问管理端地址，然后重新下载脚本再试。'
+      Wait-Key
+      exit 1
+    }
+  }
+  Write-Host '正在静默安装（可能需要 1-3 分钟）...' -ForegroundColor Cyan
+  try {
+    $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+    Write-Host ('安装进程退出码: ' + $proc.ExitCode)
+  } catch {
+    Write-Host ('静默安装失败: ' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host ('请手动运行安装包完成安装: ' + $installer)
+  }
+  Start-Sleep -Seconds 2
+  $appExe = Find-OpenCodeApp
+  if ($appExe) {
+    Write-Host ('安装完成: ' + $appExe) -ForegroundColor Green
+  } else {
+    Write-Host '安装已完成，但未自动定位到 OpenCode.exe，请从开始菜单启动。' -ForegroundColor Yellow
+  }
+}
+
+# 4. 纳管校验：用设备令牌访问网关
+try {
+  $headers = @{ Authorization = ('Bearer ' + $resp.device_token) }
+  $null = Invoke-RestMethod -Uri "$GatewayUrl/gateway/v1/models" -Headers $headers -TimeoutSec 20
+  Write-Host '纳管校验通过：设备令牌有效，调用将计入管理端。' -ForegroundColor Green
+} catch {
+  Write-Host '纳管校验未通过：请确认管理员已配置上游模型，且本机能访问管理端。' -ForegroundColor Yellow
+}
+
+Write-Host ''
+Write-Host '接入完成！' -ForegroundColor Green
+Write-Host ("配置文件: " + $cfgPath)
+if ($resp.models -and $resp.models.Count -gt 0) {
+  Write-Host '可用模型:'
+  foreach ($m in $resp.models) { Write-Host ("  - " + $m.id + " (" + $m.name + ")") }
+} else {
+  Write-Host '注意：管理员尚未配置模型，请联系管理员在系统设置中添加。' -ForegroundColor Yellow
+}
+
+# 5. 启动桌面端
+if ($appExe -and (Test-Path $appExe)) {
+  Write-Host '正在启动 OpenCode 桌面端...'
+  Start-Process -FilePath $appExe
+} else {
+  Write-Host '请手动打开 OpenCode 桌面端（开始菜单搜索 OpenCode）。'
+}
+Write-Host ''
+Wait-Key
+#PS:END
+'''
+
+
+def _installer_mb() -> int:
+    """安装包大小（MB，四舍五入），用于脚本提示语，避免写死版本体积。"""
+    try:
+        return int(EXE_PATH.stat().st_size / 1048576 + 0.5) if EXE_PATH.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _render_setup_ps(gw: str, token: str) -> str:
+    return (PS_TEMPLATE.replace("__GATEWAY__", gw)
+                      .replace("__REGTOKEN__", token)
+                      .replace("__SIZE_MB__", str(_installer_mb())))
+
+
+@router.get("/setup-ps")
+def setup_ps(token: str, request: Request, db: Session = Depends(get_db)):
+    """脚本正文（PowerShell）：由 bat 通过注册码拉取，避免把 PowerShell 嵌入 bat 导致解析问题。"""
+    payload = decode_token(token)
+    if not payload or payload.get("purpose") != "device_register":
+        raise HTTPException(status_code=401, detail="注册码无效或已过期，请重新下载安装脚本")
+    user = db.get(User, int(payload["sub"]))
+    if not user or user.status != "active":
+        raise HTTPException(status_code=403, detail="账号不可用")
+    gw = _gateway_url(request, db)
+    return PlainTextResponse(_render_setup_ps(gw, token), media_type="text/plain")
+
+
+UNINSTALL_PS = r'''
+# ============================================================
+#  OpenCode 桌面端 一键卸载脚本（由管理端生成）
+#  流程：移除配置自动同步 -> 定位安装目录 -> 结束进程 -> 调用官方卸载程序 -> 结果校验
+# ============================================================
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+try { [System.Net.WebRequest]::DefaultWebProxy = $null } catch {}
+function Wait-Key {
+  try { Read-Host '按回车键退出' | Out-Null } catch { Start-Sleep -Seconds 3 }
+}
+
+# 移除安装时注册的配置自动同步：计划任务、启动项回退脚本、同步脚本与状态目录
+function Remove-SyncMechanism {
+  if ($env:OC_UNINSTALL_DRYRUN -eq '1') { return }
+  Write-Host '正在移除配置自动同步...'
+  # 结束常驻的 -Loop 同步进程（启动项回退方案）
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -like '*OpenCodeSync*sync.ps1*' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  # 删除计划任务（主方案）
+  foreach ($task in @('OpenCodeConfigSync', 'OpenCodeConfigSyncLogon')) {
+    try { schtasks /End /TN $task 2>$null | Out-Null } catch {}
+    try { schtasks /Delete /F /TN $task 2>$null | Out-Null } catch {}
+  }
+  # 删除启动项回退脚本
+  try {
+    $startupDir = [Environment]::GetFolderPath('Startup')
+    if (-not $startupDir -and $env:APPDATA) {
+      $startupDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+    }
+    if ($startupDir) {
+      $startupVbs = Join-Path $startupDir 'OpenCodeConfigSync.vbs'
+      if (Test-Path $startupVbs) { Remove-Item $startupVbs -Force -ErrorAction SilentlyContinue }
+    }
+  } catch {}
+  # 删除同步脚本、日志与版本状态
+  if ($env:LOCALAPPDATA) {
+    $syncDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
+    if (Test-Path $syncDir) { Remove-Item $syncDir -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+  Write-Host '已移除计划任务与同步目录。' -ForegroundColor Green
+}
+
+$GatewayUrl = '__GATEWAY__'.Trim().Trim("'").Trim('"').Trim('`').TrimEnd('/')
+
+Write-Host ''
+Write-Host '=== OpenCode 卸载 ===' -ForegroundColor Cyan
+Write-Host ("主机名: " + $env:COMPUTERNAME)
+
+function Find-AppDir {
+  $roots = @()
+  if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Programs') }
+  if ($env:ProgramFiles) { $roots += $env:ProgramFiles }
+  if (${env:ProgramFiles(x86)}) { $roots += ${env:ProgramFiles(x86)} }
+  foreach ($root in $roots) {
+    try {
+      if (-not (Test-Path $root)) { continue }
+      if (Test-Path (Join-Path $root 'OpenCode.exe')) { return $root }
+      foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+        if (Test-Path (Join-Path $dir.FullName 'OpenCode.exe')) { return $dir.FullName }
+        foreach ($sub in @($dir | Get-ChildItem -Directory -ErrorAction SilentlyContinue)) {
+          if (Test-Path (Join-Path $sub.FullName 'OpenCode.exe')) { return $sub.FullName }
+        }
+      }
+    } catch {}
+  }
+  $keys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  )
+  foreach ($key in $keys) {
+    try {
+      $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -match 'OpenCode' -and $_.InstallLocation }
+      foreach ($a in $apps) {
+        if (Test-Path (Join-Path $a.InstallLocation 'OpenCode.exe')) { return $a.InstallLocation }
+      }
+    } catch {}
+  }
+  return $null
+}
+
+function Find-Uninstaller([string]$appDir) {
+  try {
+    $f = Get-ChildItem -LiteralPath $appDir -File -ErrorAction SilentlyContinue |
+         Where-Object { $_.Name -like 'Uninstall*' -and ($_.Extension -in '.exe', '.cmd', '.bat') } |
+         Select-Object -First 1
+    if ($f) { return $f.FullName }
+  } catch {}
+  # 仅匹配同一安装目录的注册表项，避免误用其他程序的卸载器
+  $norm = $appDir.TrimEnd('\')
+  $keys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  )
+  foreach ($key in $keys) {
+    try {
+      $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+              Where-Object { $_.UninstallString -and $_.InstallLocation }
+      foreach ($a in $apps) {
+        if ($a.InstallLocation.TrimEnd('\') -ne $norm) { continue }
+        $p = ([string]$a.UninstallString).Trim()
+        if ($p.StartsWith('"')) {
+          $end = $p.IndexOf('"', 1)
+          if ($end -gt 0) { return $p.Substring(1, $end - 1) }
+        }
+        return (($p -split '\s+')[0])
+      }
+    } catch {}
+  }
+  return $null
+}
+
+$appDir = Find-AppDir
+if (-not $appDir) {
+  Write-Host '未检测到 OpenCode 桌面端安装（可能已卸载）。' -ForegroundColor Yellow
+  Write-Host ('配置目录: ' + (Join-Path $env:USERPROFILE '.config\opencode'))
+  Remove-SyncMechanism
+  Wait-Key
+  exit 0
+}
+Write-Host ('安装目录: ' + $appDir)
+
+$uninstaller = Find-Uninstaller $appDir
+if (-not $uninstaller) {
+  Write-Host '未找到该安装目录对应的卸载程序。' -ForegroundColor Yellow
+  Write-Host '请在 Windows「设置 → 应用 → 已安装的应用」中卸载 OpenCode。'
+  Wait-Key
+  exit 1
+}
+Write-Host ('卸载程序: ' + $uninstaller)
+
+if ($env:OC_UNINSTALL_DRYRUN -eq '1') {
+  Write-Host '[DRYRUN] 仅检测，不执行卸载。' -ForegroundColor Yellow
+  Wait-Key
+  exit 0
+}
+
+# 先停止配置自动同步，避免卸载过程中后台任务改写配置或继续请求管理端
+Remove-SyncMechanism
+
+# 自动注销设备（尽力而为，失败不影响卸载）
+$cfgPath = Join-Path $env:USERPROFILE '.config\opencode\opencode.json'
+$devToken = $null
+if (Test-Path $cfgPath) {
+  try {
+    $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($cfg.provider -and $cfg.provider.iwk -and $cfg.provider.iwk.options) {
+      $devToken = [string]$cfg.provider.iwk.options.apiKey
+    }
+  } catch {}
+}
+if ($devToken) {
+  $bases = @($GatewayUrl)
+  if ($GatewayUrl -match '^http://') { $bases += ($GatewayUrl -replace '^http://', 'https://') }
+  $done = $false
+  $lastErr = ''
+  foreach ($b in $bases) {
+    try {
+      $null = Invoke-RestMethod -Uri "$b/api/devices/unregister" -Method Post `
+              -Headers @{ Authorization = ('Bearer ' + $devToken) } `
+              -Body ([System.Text.Encoding]::UTF8.GetBytes('{}')) `
+              -ContentType 'application/json' -TimeoutSec 15
+      $done = $true
+      break
+    } catch { $lastErr = $_.Exception.Message }
+  }
+  if ($done) {
+    Write-Host '已自动注销本设备，管理端「接入情况」中已移除。' -ForegroundColor Green
+  } else {
+    Write-Host ('自动注销设备失败（可在管理端手动删除）：' + $lastErr) -ForegroundColor Yellow
+  }
+} else {
+  Write-Host '未找到设备令牌，跳过自动注销；如需清理请在管理端删除该设备记录。'
+}
+
+Write-Host '正在结束 OpenCode 进程...'
+Get-Process -Name 'OpenCode', 'opencode', 'opencode-cli' -ErrorAction SilentlyContinue |
+  Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+
+Write-Host '正在执行卸载（静默模式）...'
+try {
+  $proc = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WorkingDirectory $appDir -Wait -PassThru
+  Write-Host ('卸载进程退出码: ' + $proc.ExitCode)
+} catch {
+  Write-Host ('执行卸载失败: ' + $_.Exception.Message) -ForegroundColor Red
+}
+
+Start-Sleep -Seconds 2
+if (-not (Test-Path $appDir)) {
+  Write-Host 'OpenCode 已卸载完成。' -ForegroundColor Green
+} elseif (-not (Test-Path (Join-Path $appDir 'OpenCode.exe'))) {
+  Write-Host 'OpenCode 主程序已移除。' -ForegroundColor Green
+} else {
+  Write-Host '自动卸载未完成，请手动卸载。' -ForegroundColor Yellow
+  Write-Host ('安装目录: ' + $appDir)
+  Write-Host '路径：Windows「设置 → 应用 → 已安装的应用」→ 找到 OpenCode → 卸载。'
+}
+
+Write-Host ''
+Write-Host ('配置文件保留在: ' + (Join-Path $env:USERPROFILE '.config\opencode'))
+Write-Host '如需彻底清理，可手动删除该目录；也可在管理端「接入情况」删除本设备记录。'
+Write-Host ''
+Wait-Key
+'''
+
+
+def _bat_uninstall_stub(gw: str, token: str) -> str:
+    """卸载脚本的 bat 引导器：纯 ASCII，拉取并执行卸载 PowerShell 正文。"""
+    return (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "title OpenCode Uninstall\r\n"
+        'set "GW=__GW__"\r\n'
+        'set "TOK=__TOKEN__"\r\n'
+        "echo === OpenCode Uninstall ===\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+        "\"$ProgressPreference='SilentlyContinue'; "
+        "[System.Net.WebRequest]::DefaultWebProxy = $null; "
+        "try { "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; "
+        "$r = Invoke-WebRequest -UseBasicParsing -Uri ($env:GW + '/api/desktop/uninstall-ps?token=' + $env:TOK); "
+        "Invoke-Expression $r.Content "
+        "} catch { "
+        "Write-Host ('Failed to load script: ' + $_.Exception.Message) -ForegroundColor Red; "
+        "Write-Host 'Check network access to the gateway, then download the script again.'; "
+        "try { Read-Host 'Press Enter to exit' | Out-Null } catch { Start-Sleep -Seconds 5 } "
+        "}\"\r\n"
+        "exit /b 0\r\n"
+    ).replace("__GW__", gw).replace("__TOKEN__", token)
+
+
+@router.get("/uninstall-ps")
+def uninstall_ps(token: str, request: Request, db: Session = Depends(get_db)):
+    payload = decode_token(token)
+    if not payload or payload.get("purpose") != "device_register":
+        raise HTTPException(status_code=401, detail="链接无效或已过期，请重新下载卸载脚本")
+    user = db.get(User, int(payload["sub"]))
+    if not user or user.status != "active":
+        raise HTTPException(status_code=403, detail="账号不可用")
+    return PlainTextResponse(
+        UNINSTALL_PS.replace("__GATEWAY__", _gateway_url(request, db)),
+        media_type="text/plain",
+    )
+
+
+@router.get("/uninstall-script")
+def uninstall_script(request: Request, user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    gw = _gateway_url(request, db)
+    token = create_reg_token(user.id)
+    audit(db, user=user, action="UNINSTALL_SCRIPT_DOWNLOAD",
+          detail="下载 OpenCode 一键卸载脚本", ip=get_client_ip(request))
+    return PlainTextResponse(
+        _bat_uninstall_stub(gw, token),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="uninstall-opencode.bat"'},
+    )
+
+
+def _bat_stub(gw: str, token: str) -> str:
+    """生成纯 ASCII 的 bat 引导器内容（不含 PowerShell 正文，避免 cmd/编码解析问题）。"""
+    return (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "title OpenCode Setup\r\n"
+        'set "GW=__GW__"\r\n'
+        'set "TOK=__TOKEN__"\r\n'
+        "echo === OpenCode Setup (managed install) ===\r\n"
+        "echo Gateway: %GW%\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+        "\"$ProgressPreference='SilentlyContinue'; "
+        "[System.Net.WebRequest]::DefaultWebProxy = $null; "
+        "try { "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; "
+        "$r = Invoke-WebRequest -UseBasicParsing -Uri ($env:GW + '/api/desktop/setup-ps?token=' + $env:TOK); "
+        "Invoke-Expression $r.Content "
+        "} catch { "
+        "Write-Host ('Failed to load script: ' + $_.Exception.Message) -ForegroundColor Red; "
+        "Write-Host 'Check network access to the gateway, then download the script again.'; "
+        "try { Read-Host 'Press Enter to exit' | Out-Null } catch { Start-Sleep -Seconds 5 } "
+        "}\"\r\n"
+        "exit /b 0\r\n"
+    ).replace("__GW__", gw).replace("__TOKEN__", token)
+
+
+@router.get("/setup-script")
+def setup_script(request: Request, user: User = Depends(get_current_user),
+                 db: Session = Depends(get_db)):
+    gw = _gateway_url(request, db)
+    token = create_reg_token(user.id)
+    content = _bat_stub(gw, token)
+    audit(db, user=user, action="SCRIPT_DOWNLOAD",
+          detail=f"下载一键配置脚本（注册码 {REG_TOKEN_DAYS} 天内有效）", ip=get_client_ip(request))
+    return PlainTextResponse(
+        content,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="opencode-setup.bat"'},
+    )

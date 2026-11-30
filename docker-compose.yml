@@ -1,0 +1,63 @@
+services:
+  db:
+    image: postgres:${PG_VERSION:-15}-alpine
+    container_name: opencode-db
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${PG_DB:-opencode}
+      POSTGRES_USER: ${PG_USER:-opencode}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?请在 .env 文件中设置 PG_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-opencode} -d ${PG_DB:-opencode}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  opencode-admin:
+    image: opencode-admin:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: opencode-admin
+    restart: unless-stopped
+    stop_grace_period: 10s
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # 宿主机端口可通过 .env 的 APP_PORT 调整（默认 8000）
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env 文件中设置 ADMIN_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:-}
+      # 应用连接 PostgreSQL（容器内网络）
+      DATABASE_URL: postgresql+psycopg://${PG_USER:-opencode}:${PG_PASSWORD}@db:5432/${PG_DB:-opencode}
+    volumes:
+      # 持久化：JWT 密钥、桌面端安装包（数据库在 pgdata 卷中）
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pgdata:

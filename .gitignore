@@ -1,0 +1,37 @@
+# ---- 运行数据与密钥（不要提交）----
+.env
+.env.*
+!.env.example
+data/
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# ---- 构建产物与依赖 ----
+frontend/node_modules/
+frontend/dist/
+backend/static/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.vite/
+
+# ---- 离线部署包（体积大，单独分发）----
+*.tar
+opencode-desktop-win-x64.exe
+vendor/
+
+# ---- 文档与临时文件 ----
+*.docx
+.screenshots/
+Microsoft/
+bash.exe.stackdump
+*.log
+.DS_Store
+Thumbs.db
+
+# ---- 编辑器与 IDE ----
+.vscode/
+.idea/
