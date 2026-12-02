@@ -22,19 +22,41 @@ def _ensure_columns() -> None:
     from sqlalchemy import inspect, text
 
     insp = inspect(engine)
-    if "users" not in insp.get_table_names():
-        return
-    cols = {c["name"] for c in insp.get_columns("users")}
-    for col in ("token_limit", "concurrency_limit"):
-        if col in cols:
-            continue
-        with engine.begin() as conn:
-            if engine.dialect.name == "postgresql":
-                conn.execute(text(
-                    f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
-            else:
-                conn.execute(text(f"ALTER TABLE users ADD COLUMN {col} INTEGER DEFAULT 0"))
-        log.info("数据库迁移：users 表已新增 %s 列", col)
+    tables = set(insp.get_table_names())
+    if "users" in tables:
+        cols = {c["name"] for c in insp.get_columns("users")}
+        for col in ("token_limit", "concurrency_limit"):
+            if col in cols:
+                continue
+            with engine.begin() as conn:
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text(
+                        f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
+                else:
+                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {col} INTEGER DEFAULT 0"))
+            log.info("数据库迁移：users 表已新增 %s 列", col)
+    if "devices" in tables:
+        cols = {c["name"] for c in insp.get_columns("devices")}
+        if "install_modes" not in cols:
+            with engine.begin() as conn:
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text(
+                        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS "
+                        "install_modes VARCHAR(64)"))
+                else:
+                    conn.execute(text(
+                        "ALTER TABLE devices ADD COLUMN install_modes VARCHAR(64)"))
+                # 历史单值 install_mode 回填为多安装方式；无历史列时默认桌面版
+                if "install_mode" in cols:
+                    conn.execute(text(
+                        "UPDATE devices SET install_modes = "
+                        "COALESCE(NULLIF(install_mode, ''), 'desktop') "
+                        "WHERE install_modes IS NULL OR install_modes = ''"))
+                else:
+                    conn.execute(text(
+                        "UPDATE devices SET install_modes = 'desktop' "
+                        "WHERE install_modes IS NULL OR install_modes = ''"))
+            log.info("数据库迁移：devices 表已新增 install_modes 列并回填历史安装方式")
 
 
 def init_db() -> None:

@@ -4,7 +4,7 @@
               title="尚未配置上游模型服务，请先前往 系统设置 配置内网 LLM 服务地址与模型列表"
               style="margin-bottom: 16px" />
 
-    <el-card class="page-card">
+    <el-card id="desktop-install" class="page-card">
       <template #header>接入指引</template>
       <el-steps :active="3" align-center style="margin: 8px 0 20px">
         <el-step title="1. 下载并运行一键脚本" description="自动下载安装包、注册本机设备、写入网关配置" />
@@ -25,6 +25,41 @@
       <div class="hint" style="margin-top: 6px">
         安装后会注册配置自动同步：管理员更新模型、系统提示词、Skills、MCP 后，
         客户端在登录时与每 10 分钟自动拉取最新配置（重启桌面端后生效）；系统提示词同时经网关即时生效。
+      </div>
+      <div class="hint" style="margin-top: 6px">
+        安装完成后自动将 <code>opencode-cli</code> 复制为 <code>opencode</code>，并把其所在的
+        <code>resources</code> 目录加入用户环境变量 PATH，重新打开终端即可使用 <code>opencode</code> 命令。
+      </div>
+    </el-card>
+
+    <el-card class="page-card" style="margin-top: 16px">
+      <template #header>IDE 插件下载</template>
+      <div class="plugin-row">
+        <div class="plugin-item">
+          <div class="plugin-title">VS Code 插件版</div>
+          <div class="plugin-desc">Sidecar for OpenCode：在 VS Code 侧边栏中使用 OpenCode</div>
+          <el-button type="primary" plain :icon="Download"
+                     :disabled="!info.vscode_plugin.available"
+                     @click="downloadPlugin('vscode')">
+            {{ info.vscode_plugin.available
+              ? `下载 VS Code 插件（${pluginSize(info.vscode_plugin.size)}）`
+              : '插件未就绪（联系管理员）' }}
+          </el-button>
+        </div>
+        <div class="plugin-item">
+          <div class="plugin-title">IDEA 插件版</div>
+          <div class="plugin-desc">OpenCode GUI Only：在 IntelliJ IDEA 中使用 OpenCode</div>
+          <el-button type="primary" plain :icon="Download"
+                     :disabled="!info.idea_plugin.available"
+                     @click="downloadPlugin('idea')">
+            {{ info.idea_plugin.available
+              ? `下载 IDEA 插件（${pluginSize(info.idea_plugin.size)}）`
+              : '插件未就绪（联系管理员）' }}
+          </el-button>
+        </div>
+      </div>
+      <div class="hint" style="margin-top: 12px">
+        插件依赖 OpenCode 桌面版，请先完成上方桌面版安装再安装插件；下载插件后设备将标记为对应安装方式。
       </div>
     </el-card>
 
@@ -74,15 +109,30 @@
 
 <script setup>
 import { onMounted, ref } from 'vue'
-import { Delete, MagicStick } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Delete, Download, MagicStick } from '@element-plus/icons-vue'
 import api from '../api'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
-const info = ref({ gateway_url: '', exe_available: false, exe_size: 0, models: [], upstream_configured: false, reg_token_days: 7 })
+const info = ref({
+  gateway_url: '',
+  exe_available: false,
+  exe_size: 0,
+  vscode_plugin: { available: false, size: 0 },
+  idea_plugin: { available: false, size: 0 },
+  models: [],
+  upstream_configured: false,
+  reg_token_days: 7,
+})
 
 function authHeader() {
   return { authorization: `Bearer ${localStorage.getItem('oc_token')}` }
+}
+
+function pluginSize(size) {
+  if (!size) return '0 MB'
+  return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${(size / 1024).toFixed(0)} KB`
 }
 
 async function downloadScript() {
@@ -90,6 +140,44 @@ async function downloadScript() {
   if (!resp.ok) return
   const blob = await resp.blob()
   triggerSave(blob, 'opencode-setup.bat')
+}
+
+async function downloadPlugin(mode) {
+  try {
+    await ElMessageBox.confirm(
+      '请先行下载 OpenCode 桌面版。IDE 插件依赖桌面版本地服务，未安装桌面版时插件无法正常使用。',
+      '安装提示',
+      {
+        confirmButtonText: '前往下载桌面版',
+        cancelButtonText: '继续下载插件',
+        distinguishCancelAndClose: true,
+        type: 'warning',
+      },
+    )
+    document.getElementById('desktop-install')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    return
+  } catch (action) {
+    if (action !== 'cancel') return
+  }
+
+  const resp = await fetch(`/api/desktop/plugin/${mode}`, { headers: authHeader() })
+  if (!resp.ok) {
+    let detail = '插件下载失败'
+    try {
+      const data = await resp.json()
+      if (data.detail) detail = data.detail
+    } catch {}
+    ElMessage.error(detail)
+    return
+  }
+  const matched = resp.headers.get('X-Device-Matched')
+  const filename = mode === 'vscode' ? 'opencode-sidecar-0.2.0.vsix' : 'opencode-plugin-gui-only-26.9.2910.zip'
+  triggerSave(await resp.blob(), filename)
+  if (matched === '0') {
+    ElMessage.warning('插件已下载；未检测到已接入的桌面版设备，请先安装 OpenCode 桌面版后再安装插件。')
+  } else {
+    ElMessage.success('插件已开始下载')
+  }
 }
 
 async function downloadUninstall() {
@@ -118,4 +206,11 @@ onMounted(async () => {
 .btn-row { display: flex; gap: 16px; justify-content: center; margin-bottom: 12px; }
 .hint { color: #909399; font-size: 12px; text-align: center; }
 .gateway-url { font-size: 15px; word-break: break-all; padding: 8px; background: #f6f8fa; border-radius: 6px; }
+.plugin-row { display: flex; gap: 16px; flex-wrap: wrap; }
+.plugin-item {
+  flex: 1; min-width: 260px; padding: 16px; border: 1px solid #ebeef5;
+  border-radius: 8px; text-align: center;
+}
+.plugin-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+.plugin-desc { color: #909399; font-size: 12px; margin-bottom: 12px; }
 </style>

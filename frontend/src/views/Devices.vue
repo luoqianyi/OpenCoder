@@ -8,7 +8,7 @@
         </el-input>
         <el-button type="primary" :icon="Search" @click="reload">查询</el-button>
         <el-button :icon="Refresh" @click="reload">刷新</el-button>
-        <span class="hint">在 OpenCode桌面版 页面运行一键配置脚本后，设备将自动出现在此处</span>
+        <span class="hint">在 OpenCode软件下载 页面运行一键配置脚本后，设备将自动出现在此处</span>
       </div>
     </template>
 
@@ -16,6 +16,12 @@
       <el-table-column prop="hostname" label="主机名" min-width="140" />
       <el-table-column prop="ip" label="主机 IP" min-width="130" />
       <el-table-column prop="username" label="工号" width="100" />
+      <el-table-column label="安装方式" min-width="220">
+        <template #default="{ row }">
+          <el-tag v-for="mode in modesOf(row)" :key="mode" :type="modeTag(mode)"
+                  effect="plain" class="mode-tag">{{ modeLabel(mode) }}</el-tag>
+        </template>
+      </el-table-column>
       <el-table-column label="状态" width="100">
         <template #default="{ row }">
           <el-tag :type="row.online ? 'success' : 'info'" effect="dark">
@@ -56,6 +62,24 @@ const items = ref([])
 const keyword = ref('')
 const loading = ref(false)
 
+const MODE_LABELS = { desktop: '桌面版', vscode: 'VS Code 插件版', idea: 'IDEA 插件版' }
+const MODE_TAG_TYPES = { desktop: 'primary', vscode: 'success', idea: 'warning' }
+
+function modesOf(row) {
+  const raw = row.install_modes
+  if (Array.isArray(raw)) return raw.length ? raw : ['desktop']
+  if (typeof raw === 'string' && raw) return raw.split(',').filter(Boolean)
+  return ['desktop']
+}
+
+function modeLabel(mode) {
+  return MODE_LABELS[mode] || '桌面版'
+}
+
+function modeTag(mode) {
+  return MODE_TAG_TYPES[mode] || 'info'
+}
+
 function fmtTime(ts) {
   return ts ? dayjs(ts * 1000).format('YYYY-MM-DD HH:mm:ss') : '-'
 }
@@ -81,4 +105,5 @@ onMounted(reload)
 
 <style scoped>
 .hint { color: #909399; font-size: 12px; }
+.mode-tag { margin-right: 6px; margin-bottom: 2px; }
 </style>

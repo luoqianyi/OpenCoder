@@ -7,15 +7,43 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response, Streami
 from sqlalchemy.orm import Session
 
 from ..audit import audit, available_models, config_version, get_settings
-from ..config import EXE_PATH, REG_TOKEN_DAYS
+from ..config import EXE_PATH, PLUGINS_DIR, PROJECT_ROOT, REG_TOKEN_DAYS
 from ..deps import get_client_ip, get_current_user, get_db
 from ..models import Device, User
 from ..security import create_reg_token, decode_token, sha256_hex
-from .devices import _gateway_url
+from .devices import _gateway_url, merge_install_modes
 
 router = APIRouter(prefix="/api/desktop", tags=["desktop"])
 log = logging.getLogger("opencode-admin.desktop")
 CHUNK_SIZE = 256 * 1024
+
+# IDE 插件安装包：mode -> (文件名, 显示名)
+PLUGIN_SPECS = {
+    "vscode": ("opencode-sidecar-0.2.0.vsix", "VS Code 插件"),
+    "idea": ("opencode-plugin-gui-only-26.9.2910.zip", "IDEA 插件"),
+}
+PLUGIN_FALLBACK_DIR = PROJECT_ROOT / "downloads" / "opencode-v1.18.31-ide"
+
+
+def _plugin_path(mode: str):
+    """按模式解析插件安装包：优先 data/plugins，回退到仓库 downloads 目录。"""
+    spec = PLUGIN_SPECS.get(mode)
+    if not spec:
+        return None
+    for base in (PLUGINS_DIR, PLUGIN_FALLBACK_DIR):
+        candidate = base / spec[0]
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _plugin_info(mode: str) -> dict:
+    p = _plugin_path(mode)
+    return {
+        "available": bool(p),
+        "size": p.stat().st_size if p else 0,
+        "filename": PLUGIN_SPECS[mode][0],
+    }
 
 
 @router.get("/info")
@@ -25,11 +53,40 @@ def info(request: Request, user: User = Depends(get_current_user), db: Session =
         "gateway_url": f"{_gateway_url(request, db)}/gateway/v1",
         "exe_available": EXE_PATH.is_file(),
         "exe_size": EXE_PATH.stat().st_size if EXE_PATH.is_file() else 0,
+        "vscode_plugin": _plugin_info("vscode"),
+        "idea_plugin": _plugin_info("idea"),
         "models": available_models(settings),
         "upstream_configured": bool(settings.get("upstream_base_url")
                                     or settings.get("upstreams")),
         "reg_token_days": REG_TOKEN_DAYS,
     }
+
+
+@router.get("/plugin/{mode}")
+def download_plugin(mode: str, request: Request,
+                    user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """下载 IDE 插件安装包，并把当前用户已有设备标记为对应的安装方式。"""
+    if mode not in PLUGIN_SPECS:
+        raise HTTPException(status_code=404, detail="不支持的插件类型")
+    path = _plugin_path(mode)
+    if not path:
+        raise HTTPException(status_code=404, detail="插件安装包未就绪，请联系管理员")
+    filename, label = PLUGIN_SPECS[mode]
+
+    # 仅更新已有设备记录，不因下载插件而新建设备
+    d = (db.query(Device)
+           .filter(Device.user_id == user.id, Device.status == "active")
+           .order_by(Device.last_active_at.desc().nullslast(), Device.registered_at.desc())
+           .first())
+    if d:
+        d.install_modes = merge_install_modes(d.install_modes, mode)
+        db.commit()
+    audit(db, user=user, action="PLUGIN_DOWNLOAD",
+          detail=f"下载 {label} 安装包" + (f"（{d.hostname}）" if d else "（尚未接入桌面版）"),
+          ip=get_client_ip(request))
+    return FileResponse(path, filename=filename, media_type="application/octet-stream",
+                        headers={"X-Install-Mode": mode,
+                                 "X-Device-Matched": "1" if d else "0"})
 
 
 @router.get("/download")
@@ -184,7 +241,7 @@ Write-Host ("本机IP: " + $ip)
 # 若地址是 http:// 会先尝试 https://，避免 HTTPS 网关的 301 跳转把 POST 变成 GET（表现为 404）
 $bases = @($GatewayUrl)
 if ($GatewayUrl -match '^http://') { $bases += ($GatewayUrl -replace '^http://', 'https://') }
-$body = @{ reg_token = $RegToken; hostname = $env:COMPUTERNAME; ip = "$ip" } | ConvertTo-Json
+$body = @{ reg_token = $RegToken; hostname = $env:COMPUTERNAME; ip = "$ip"; install_mode = 'desktop' } | ConvertTo-Json
 $resp = $null
 $errs = @()
 foreach ($base in $bases) {
@@ -569,6 +626,71 @@ if ($appExe) {
     Write-Host ('安装完成: ' + $appExe) -ForegroundColor Green
   } else {
     Write-Host '安装已完成，但未自动定位到 OpenCode.exe，请从开始菜单启动。' -ForegroundColor Yellow
+  }
+}
+
+# 3.1 准备 opencode 命令行：复制 opencode-cli 为 opencode，并写入用户 PATH
+function Get-CliResourceDirs {
+  $dirs = @()
+  if ($env:USERPROFILE) {
+    $dirs += (Join-Path $env:USERPROFILE 'Downloads\ai.opencode.desktop\resources')
+  }
+  if ($appExe) { $dirs += (Join-Path (Split-Path $appExe -Parent) 'resources') }
+  if ($PSScriptRoot) { $dirs += (Join-Path $PSScriptRoot 'ai.opencode.desktop\resources') }
+  if ($env:LOCALAPPDATA) {
+    $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\resources')
+    $dirs += (Join-Path $env:LOCALAPPDATA 'ai.opencode.desktop\resources')
+  }
+  if ($env:APPDATA) { $dirs += (Join-Path $env:APPDATA 'ai.opencode.desktop\resources') }
+  return $dirs
+}
+
+$cliDest = $null
+$cliDir = $null
+foreach ($dir in (Get-CliResourceDirs)) {
+  try {
+    if (-not $dir -or -not (Test-Path $dir)) { continue }
+    $src = Join-Path $dir 'opencode-cli.exe'
+    if (-not (Test-Path $src)) {
+      $alt = Join-Path $dir 'opencode-cli'
+      if (Test-Path $alt) { $src = $alt }
+    }
+    if (-not (Test-Path $src)) { continue }
+    $dest = Join-Path $dir 'opencode.exe'
+    if (-not (Test-Path $dest)) {
+      Copy-Item $src $dest -Force
+      Write-Host ('已复制命令行: ' + $src + ' -> ' + $dest) -ForegroundColor Green
+    } else {
+      Write-Host ('命令行已存在: ' + $dest)
+    }
+    $cliDest = $dest
+    $cliDir = $dir
+    break
+  } catch {
+    Write-Host ('准备命令行失败: ' + $_.Exception.Message) -ForegroundColor Yellow
+  }
+}
+
+if (-not $cliDest) {
+  Write-Host '未找到 opencode-cli，已跳过命令行准备（不影响桌面端使用）。' -ForegroundColor Yellow
+} elseif ($env:OC_SKIP_PATH_SETUP -eq '1') {
+  Write-Host '测试模式：已跳过 PATH 环境变量写入'
+} else {
+  try {
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @()
+    if ($userPath) {
+      $parts = @($userPath -split ';' | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+    }
+    if ($parts -notcontains $cliDir) {
+      [Environment]::SetEnvironmentVariable('Path', (($parts + $cliDir) -join ';'), 'User')
+      Write-Host ('已加入用户环境变量 PATH: ' + $cliDir) -ForegroundColor Green
+    } else {
+      Write-Host ('用户环境变量 PATH 已包含: ' + $cliDir)
+    }
+    if (($env:Path -split ';') -notcontains $cliDir) { $env:Path = $env:Path + ';' + $cliDir }
+  } catch {
+    Write-Host ('写入 PATH 失败: ' + $_.Exception.Message) -ForegroundColor Yellow
   }
 }
 

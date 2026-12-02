@@ -119,6 +119,9 @@ print("== 3. 设备接入 ==")
 c.headers["authorization"] = f"Bearer {user_token}"
 r = c.get("/api/desktop/info")
 check("desktop info", r.status_code == 200 and r.json()["exe_available"], r.text)
+check("desktop info plugins available", r.json().get("vscode_plugin", {}).get("available")
+      and r.json().get("idea_plugin", {}).get("available")
+      and r.json()["vscode_plugin"].get("size", 0) > 0, r.text[:300])
 r = c.get("/api/desktop/reg-token")
 check("get reg token", r.status_code == 200, r.text)
 reg_token = r.json()["token"]
@@ -263,7 +266,8 @@ check("calls filter status", r.json()["total"] == 1, r.text)
 r = c.get("/api/devices")
 devs = r.json()["items"]
 check("devices list online", r.status_code == 200 and len(devs) == 1
-      and devs[0]["online"] is True and devs[0]["hostname"] == "PC-TEST-01", r.text)
+      and devs[0]["online"] is True and devs[0]["hostname"] == "PC-TEST-01"
+      and devs[0]["install_modes"] == ["desktop"], r.text)
 
 r = c.get("/api/admin/audit-logs")
 logs = r.json()
@@ -378,9 +382,30 @@ r = c.get("/api/desktop/package", params={"token": "invalid"})
 check("package rejects invalid token", r.status_code == 401, r.text)
 r = c.get("/api/desktop/setup-ps", params={"token": reg})
 check("setup ps by reg token", r.status_code == 200 and "#PS:BEGIN" in r.text
-      and "api/devices/register" in r.text, r.text[:200])
+      and "api/devices/register" in r.text
+      and "install_mode = 'desktop'" in r.text
+      and "opencode-cli" in r.text and "OC_SKIP_PATH_SETUP" in r.text, r.text[:200])
 r = c.get("/api/desktop/setup-ps", params={"token": "invalid"})
 check("setup ps rejects invalid token", r.status_code == 401, r.text)
+
+print("== 9.1 IDE 插件下载与安装方式标记 ==")
+r = c.get("/api/desktop/plugin/vscode")
+check("vscode plugin download", r.status_code == 200 and r.content[:2] == b"PK"
+      and r.headers.get("x-install-mode") == "vscode"
+      and r.headers.get("x-device-matched") == "1",
+      f"status={r.status_code} mode={r.headers.get('x-install-mode')} "
+      f"matched={r.headers.get('x-device-matched')}")
+r = c.get("/api/devices")
+modes = next(d["install_modes"] for d in r.json()["items"] if d["hostname"] == "PC-TEST-01")
+check("device marks vscode cumulatively", modes == ["desktop", "vscode"], str(modes))
+r = c.get("/api/desktop/plugin/idea")
+check("idea plugin download", r.status_code == 200 and r.content[:2] == b"PK"
+      and r.headers.get("x-install-mode") == "idea", f"status={r.status_code}")
+r = c.get("/api/devices")
+modes = next(d["install_modes"] for d in r.json()["items"] if d["hostname"] == "PC-TEST-01")
+check("device marks all install modes", modes == ["desktop", "vscode", "idea"], str(modes))
+r = c.get("/api/desktop/plugin/unknown")
+check("plugin rejects unknown mode", r.status_code == 404, r.text)
 r = c.get("/api/desktop/uninstall-script")
 check("uninstall script stub", r.status_code == 200
       and "uninstall-opencode.bat" in r.headers.get("content-disposition", "")
@@ -408,6 +433,12 @@ check("device self unregister", r.status_code == 200, r.text)
 r = httpx.post(f"{BASE}/api/devices/unregister", json={},
                headers={"authorization": "Bearer dev-invalid"})
 check("unregister rejects bad token", r.status_code == 401, r.text)
+r = c2.get("/api/desktop/plugin/vscode")
+check("plugin download without device", r.status_code == 200
+      and r.headers.get("x-device-matched") == "0", r.text[:200])
+r = c2.get("/api/desktop/plugin/idea")
+check("plugin download no device still serves file", r.status_code == 200
+      and r.content[:2] == b"PK", str(r.status_code))
 
 print("== 10. 审计日志（下载动作） ==")
 c.headers["authorization"] = f"Bearer {admin_token}"

@@ -10,7 +10,7 @@
         <el-menu-item index="/overview"><el-icon><DataLine /></el-icon>总览</el-menu-item>
         <el-menu-item index="/devices"><el-icon><Monitor /></el-icon>接入情况</el-menu-item>
         <el-menu-item index="/calls"><el-icon><Document /></el-icon>调用明细</el-menu-item>
-        <el-menu-item index="/desktop"><el-icon><Download /></el-icon>OpenCode桌面版</el-menu-item>
+        <el-menu-item index="/desktop"><el-icon><Download /></el-icon>OpenCode软件下载</el-menu-item>
         <el-menu-item v-if="auth.isAdmin" index="/distribution"><el-icon><MagicStick /></el-icon>配置下发</el-menu-item>
         <el-menu-item v-if="auth.isAdmin" index="/audit"><el-icon><Tickets /></el-icon>审计日志</el-menu-item>
         <el-menu-item v-if="auth.isAdmin" index="/users"><el-icon><User /></el-icon>用户管理</el-menu-item>
