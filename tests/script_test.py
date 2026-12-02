@@ -45,6 +45,8 @@ env["COMPUTERNAME"] = "PC-SCRIPT-TEST"
 env["OC_SKIP_INSTALL"] = "1"
 # 测试模式不注册系统计划任务，避免污染本机
 env["OC_SKIP_SYNC_TASK"] = "1"
+# 测试模式不写入用户 PATH，避免污染本机环境变量
+env["OC_SKIP_PATH_SETUP"] = "1"
 
 # 模拟双击运行（stdin 提供回车给 Read-Host）
 cmd = f'cmd /c "echo. | "{bat_path}""'
@@ -82,9 +84,12 @@ print(json.dumps(cfg, ensure_ascii=False, indent=2)[:600])
 
 # 设备已注册
 r = c.get("/api/devices")
-hostnames = [d["hostname"] for d in r.json()["items"]]
+devices = r.json()["items"]
+hostnames = [d["hostname"] for d in devices]
 assert "PC-SCRIPT-TEST" in hostnames, f"设备未注册: {hostnames}"
-print("=== 设备 PC-SCRIPT-TEST 已注册 ===")
+dev = next(d for d in devices if d["hostname"] == "PC-SCRIPT-TEST")
+assert dev["install_modes"] == ["desktop"], f"安装方式错误: {dev}"
+print("=== 设备 PC-SCRIPT-TEST 已注册（桌面版） ===")
 
 # 合并逻辑：预置已有配置再跑一遍
 existing = {

@@ -14,6 +14,23 @@ from .overview import _online_threshold_minutes, device_online
 
 router = APIRouter(prefix="/api/devices", tags=["devices"])
 
+INSTALL_MODE_ORDER = ("desktop", "vscode", "idea")
+INSTALL_MODE_LABELS = {"desktop": "桌面版", "vscode": "VS Code 插件版",
+                       "idea": "IDEA 插件版"}
+
+
+def parse_install_modes(raw: str | None) -> list[str]:
+    """逗号分隔的安装方式 -> 去重并保持固定顺序的列表。"""
+    values = {m.strip() for m in (raw or "").split(",") if m.strip()}
+    return [m for m in INSTALL_MODE_ORDER if m in values]
+
+
+def merge_install_modes(raw: str | None, mode: str) -> str:
+    """在已有安装方式上追加一种（用于累计桌面版/VS Code/IDEA 多端安装）。"""
+    values = set(parse_install_modes(raw))
+    values.add(mode)
+    return ",".join([m for m in INSTALL_MODE_ORDER if m in values])
+
 
 @router.get("")
 def list_devices(keyword: str = "", user: User = Depends(get_current_user),
@@ -35,6 +52,7 @@ def list_devices(keyword: str = "", user: User = Depends(get_current_user),
             "hostname": d.hostname,
             "ip": d.ip,
             "status": d.status,
+            "install_modes": parse_install_modes(d.install_modes),
             "online": d.status == "active" and device_online(d.last_active_at, threshold),
             "registered_at": d.registered_at,
             "last_active_at": d.last_active_at,
@@ -118,6 +136,7 @@ def register_device(body: DeviceRegisterIn, request: Request, db: Session = Depe
     device_token = "dev-" + secrets.token_urlsafe(32)
     hostname = (body.hostname or "").strip()[:256]
     ip = (body.ip or "").strip() or get_client_ip(request)
+    install_mode = body.install_mode or "desktop"
 
     # 单设备限制：一个账号只允许在一台电脑（IP）上安装使用；
     # 同一主机名换 IP（DHCP 变化）视为同一台机器，允许并更新。
@@ -146,15 +165,17 @@ def register_device(body: DeviceRegisterIn, request: Request, db: Session = Depe
         d.token_hash = sha256_hex(device_token)
         d.ip = ip
         d.status = "active"
+        d.install_modes = merge_install_modes(d.install_modes, install_mode)
     else:
         d = Device(user_id=user.id, token_hash=sha256_hex(device_token),
-                   hostname=hostname, ip=ip)
+                   hostname=hostname, ip=ip, install_modes=install_mode)
         db.add(d)
     db.commit()
     db.refresh(d)
 
+    mode_label = INSTALL_MODE_LABELS.get(install_mode, install_mode)
     audit(db, user=user, action="DEVICE_REGISTER",
-          detail=f"设备接入：{hostname}（{ip}）", ip=get_client_ip(request))
+          detail=f"设备接入：{hostname}（{ip}，{mode_label}）", ip=get_client_ip(request))
 
     settings = get_settings(db)
     gw = _gateway_url(request, db)

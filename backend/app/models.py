@@ -36,6 +36,7 @@ class Device(Base):
     hostname: Mapped[str] = mapped_column(String(256), default="")
     ip: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(16), default="active")  # active / disabled
+    install_modes: Mapped[str] = mapped_column(String(64), default="desktop")  # 逗号分隔：desktop,vscode,idea
     registered_at: Mapped[float] = mapped_column(Float, default=now)
     last_active_at: Mapped[float | None] = mapped_column(Float, nullable=True)
 

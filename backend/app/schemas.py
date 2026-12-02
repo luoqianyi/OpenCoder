@@ -58,6 +58,15 @@ class DeviceRegisterIn(BaseModel):
     reg_token: str
     hostname: str = Field(default="", max_length=256)
     ip: str = Field(default="", max_length=64)
+    install_mode: str = "desktop"
+
+    @field_validator("install_mode")
+    @classmethod
+    def check_install_mode(cls, v: str) -> str:
+        v = (v or "desktop").strip().lower()
+        if v not in ("desktop", "vscode", "idea"):
+            raise ValueError("安装方式必须为 desktop / vscode / idea")
+        return v
 
 
 NAME_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
