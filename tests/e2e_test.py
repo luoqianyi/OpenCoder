@@ -161,6 +161,14 @@ check("client config by device token", cc.status_code == 200 and bool(ccj.get("v
 check("client config rejects bad token", httpx.get(
     f"{BASE}/api/desktop/client-config",
     headers={"authorization": "Bearer dev-bad"}, timeout=30).status_code == 401, "expected 401")
+r = httpx.post(f"{BASE}/api/desktop/config-report",
+               headers={"authorization": f"Bearer {device_token}"},
+               json={"config_hash": "abc123", "changed_keys": ["permission", "mcp"]})
+check("config report accepted", r.status_code == 200, r.text)
+r = httpx.post(f"{BASE}/api/desktop/config-report",
+               headers={"authorization": "Bearer dev-bad"},
+               json={"config_hash": "abc123", "changed_keys": []})
+check("config report rejects bad token", r.status_code == 401, r.text)
 
 print("== 4. 网关调用（非流式） ==")
 gw = httpx.Client(base_url=BASE, timeout=60)
@@ -411,7 +419,10 @@ check("uninstall script stub", r.status_code == 200
       and "uninstall-opencode.bat" in r.headers.get("content-disposition", "")
       and "/api/desktop/uninstall-ps?token=" in r.text and r.text.isascii(), r.text[:200])
 r = c.get("/api/desktop/uninstall-ps", params={"token": reg})
-check("uninstall ps by reg token", r.status_code == 200 and "OpenCode 卸载" in r.text, r.text[:100])
+check("uninstall ps by reg token", r.status_code == 200 and "OpenCode 卸载" in r.text
+      and "Remove-UserData" in r.text
+      and ".local\\share\\opencode" in r.text
+      and "ai.opencode.desktop" in r.text, r.text[:200])
 r = c.get("/api/desktop/uninstall-ps", params={"token": "invalid"})
 check("uninstall ps rejects invalid token", r.status_code == 401, r.text)
 
@@ -427,6 +438,13 @@ c2.headers["authorization"] = f"Bearer {ut2}"
 reg2 = c2.get("/api/desktop/reg-token").json()["token"]
 d2 = c2.post("/api/devices/register", json={
     "reg_token": reg2, "hostname": "PC-UNREG", "ip": "10.2.2.2"}).json()
+# 先产生一条调用记录，验证有历史调用的设备也能正常自动注销
+gw2 = httpx.Client(base_url=BASE, timeout=30)
+r = gw2.post("/gateway/v1/chat/completions",
+             headers={"authorization": f"Bearer {d2['device_token']}"},
+             json={"model": "test-chat",
+                   "messages": [{"role": "user", "content": "unregister with call"}]})
+check("call before unregister", r.status_code == 200, r.text[:200])
 r = httpx.post(f"{BASE}/api/devices/unregister", json={},
                headers={"authorization": f"Bearer {d2['device_token']}"})
 check("device self unregister", r.status_code == 200, r.text)
@@ -444,7 +462,8 @@ print("== 10. 审计日志（下载动作） ==")
 c.headers["authorization"] = f"Bearer {admin_token}"
 r = c.get("/api/admin/audit-logs")
 actions = {x["action"] for x in r.json()["items"]}
-check("audit download actions", {"EXE_DOWNLOAD", "SCRIPT_DOWNLOAD"} <= actions, str(actions))
+check("audit download actions", {"EXE_DOWNLOAD", "SCRIPT_DOWNLOAD",
+                                 "CLIENT_CONFIG_MODIFIED"} <= actions, str(actions))
 
 print()
 print(f"===== 结果: {len(passed)} 通过 / {len(failed)} 失败 =====")

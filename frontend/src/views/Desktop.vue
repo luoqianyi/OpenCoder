@@ -68,7 +68,7 @@
       <el-steps :active="3" align-center style="margin: 4px 0 16px">
         <el-step title="1. 关闭桌面端" description="卸载会先自动结束 OpenCode 进程" />
         <el-step title="2. 运行一键卸载脚本" description="自动定位安装目录并调用官方卸载程序（静默）" />
-        <el-step title="3. 清理（可选）" description="删除配置目录，并在接入情况中移除本设备" />
+        <el-step title="3. 清理对话与配置" description="自动删除对话数据、配置目录和桌面端状态" />
       </el-steps>
       <div class="btn-row">
         <el-button type="danger" plain size="large" :icon="Delete" @click="downloadUninstall">
@@ -76,9 +76,10 @@
         </el-button>
       </div>
       <div class="hint">
-        脚本会先自动注销本设备（从「接入情况」移除），再结束 OpenCode 进程并静默卸载；
-        如需先预览（不执行），可在运行前设置环境变量 <code>OC_UNINSTALL_DRYRUN=1</code>。
-        配置文件默认保留在 <code>%USERPROFILE%\.config\opencode</code>，可按需手动删除。
+        脚本会先自动注销本设备（从「接入情况」移除），再结束 OpenCode 进程并静默卸载，
+        最后删除对话数据与配置：<code>%USERPROFILE%\.local\share\opencode</code>、
+        <code>%USERPROFILE%\.config\opencode</code>、<code>%APPDATA%\ai.opencode.desktop</code>。
+        删除后不可恢复，请提前备份需要的配置；如需先预览，可设置 <code>OC_UNINSTALL_DRYRUN=1</code>。
       </div>
     </el-card>
 

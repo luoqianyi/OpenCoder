@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import audit, available_models, config_version, get_settings
 from ..deps import get_client_ip, get_current_user, get_db
-from ..models import Device, User
+from ..models import ApiCall, Device, User
 from ..schemas import DeviceRegisterIn
 from ..security import create_reg_token, decode_token, sha256_hex
 from .overview import _online_threshold_minutes, device_online
@@ -69,10 +69,14 @@ def delete_device(device_id: int, request: Request,
     if user.role != "admin" and d.user_id != user.id:
         raise HTTPException(status_code=403, detail="无权操作他人设备")
     owner = db.get(User, d.user_id)
+    hostname, ip = d.hostname, d.ip
+    # 先解除调用记录对设备的引用，保留历史调用明细，避免外键约束导致删除失败
+    db.query(ApiCall).filter(ApiCall.device_id == d.id).update(
+        {ApiCall.device_id: None}, synchronize_session=False)
     db.delete(d)
     db.commit()
     audit(db, user=user, action="DEVICE_DELETE",
-          detail=f"删除设备 {d.hostname}（{d.ip}，工号 {owner.username if owner else d.user_id}）",
+          detail=f"删除设备 {hostname}（{ip}，工号 {owner.username if owner else d.user_id}）",
           ip=get_client_ip(request))
     return {"ok": True}
 
@@ -115,6 +119,9 @@ def unregister_device(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="设备令牌无效")
     owner = db.get(User, d.user_id)
     hostname, ip = d.hostname, d.ip
+    # 先解除调用记录对设备的引用，保留历史调用明细，避免外键约束导致注销失败
+    db.query(ApiCall).filter(ApiCall.device_id == d.id).update(
+        {ApiCall.device_id: None}, synchronize_session=False)
     db.delete(d)
     db.commit()
     audit(db, username=owner.username if owner else "", action="DEVICE_UNREGISTER",

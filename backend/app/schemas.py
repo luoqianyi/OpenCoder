@@ -69,6 +69,17 @@ class DeviceRegisterIn(BaseModel):
         return v
 
 
+class ConfigReportIn(BaseModel):
+    """客户端上报 opencode.json 被本地修改。"""
+    config_hash: str = Field(default="", max_length=128)
+    changed_keys: list[str] = []
+
+    @field_validator("changed_keys")
+    @classmethod
+    def check_changed_keys(cls, v: list[str]) -> list[str]:
+        return [str(k).strip()[:64] for k in (v or [])[:20] if str(k).strip()]
+
+
 NAME_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 
