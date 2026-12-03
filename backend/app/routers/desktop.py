@@ -10,6 +10,7 @@ from ..audit import audit, available_models, config_version, get_settings
 from ..config import EXE_PATH, PLUGINS_DIR, PROJECT_ROOT, REG_TOKEN_DAYS
 from ..deps import get_client_ip, get_current_user, get_db
 from ..models import Device, User
+from ..schemas import ConfigReportIn
 from ..security import create_reg_token, decode_token, sha256_hex
 from .devices import _gateway_url, merge_install_modes
 
@@ -194,6 +195,25 @@ def client_config(request: Request, db: Session = Depends(get_db)):
                     media_type="application/json; charset=utf-8")
 
 
+@router.post("/config-report")
+def config_report(body: ConfigReportIn, request: Request, db: Session = Depends(get_db)):
+    """客户端定时上报 opencode.json 被本地修改（设备令牌鉴权），写入审计日志。"""
+    d = _auth_device(request, db)
+    if not d:
+        raise HTTPException(status_code=401, detail="设备令牌无效")
+    user = db.get(User, d.user_id)
+    if not user or user.status != "active":
+        raise HTTPException(status_code=403, detail="账号不可用")
+    if body.changed_keys:
+        keys = "、".join(body.changed_keys)
+        detail = f"客户端修改 opencode.json：{d.hostname}（{d.ip}），涉及 {keys}"
+    else:
+        detail = f"客户端修改 opencode.json：{d.hostname}（{d.ip}），内容已变更"
+    audit(db, user=user, action="CLIENT_CONFIG_MODIFIED", detail=detail,
+          ip=get_client_ip(request))
+    return {"ok": True}
+
+
 @router.get("/reg-token")
 def reg_token(user: User = Depends(get_current_user)):
     return {"token": create_reg_token(user.id), "expires_in_days": REG_TOKEN_DAYS}
@@ -346,17 +366,32 @@ if ($skillPaths.Count -gt 0) {
   }
 }
 
-# 2.3 下发 MCP（合并进 mcp.servers，同名覆盖）
+# 2.3 下发 MCP（OpenCode 1.x：直接放在 mcp.<名称> 下，同名覆盖）
+if ($cfg.PSObject.Properties['mcp'] -and $cfg.mcp -and $cfg.mcp.PSObject.Properties['servers']) {
+  # 清理旧版本写入的 mcp.servers 容器（1.x 不识别该结构）
+  $cfg.mcp.PSObject.Properties.Remove('servers')
+}
 foreach ($m in @($resp.mcps)) {
   if (-not $m -or -not $m.name) { continue }
   if (-not $cfg.PSObject.Properties['mcp'] -or -not $cfg.mcp) {
     $cfg | Add-Member -MemberType NoteProperty -Name 'mcp' -Value (New-Object PSObject) -Force
   }
-  if (-not $cfg.mcp.PSObject.Properties['servers'] -or -not $cfg.mcp.servers) {
-    $cfg.mcp | Add-Member -MemberType NoteProperty -Name 'servers' -Value (New-Object PSObject) -Force
-  }
-  $cfg.mcp.servers | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
+  $cfg.mcp | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
   Write-Host ('MCP 已下发: ' + $m.name)
+}
+
+# 2.4 写入权限策略：bash / edit / 管理端 MCP 均需用户确认
+$perm = $null
+if ($cfg.PSObject.Properties['permission']) { $perm = $cfg.permission }
+if (-not $perm -or -not ($perm -is [System.Management.Automation.PSCustomObject])) {
+  $perm = New-Object PSObject
+  $cfg | Add-Member -MemberType NoteProperty -Name 'permission' -Value $perm -Force
+}
+$perm | Add-Member -MemberType NoteProperty -Name 'bash' -Value 'ask' -Force
+$perm | Add-Member -MemberType NoteProperty -Name 'edit' -Value 'ask' -Force
+foreach ($m in @($resp.mcps)) {
+  if (-not $m -or -not $m.name) { continue }
+  $perm | Add-Member -MemberType NoteProperty -Name ([string]$m.name + '_*') -Value 'ask' -Force
 }
 
 $cfgJson = $cfg | ConvertTo-Json -Depth 20
@@ -365,9 +400,15 @@ $cfgJson = $cfg | ConvertTo-Json -Depth 20
 Write-Host ''
 Write-Host ('配置已写入: ' + $cfgPath) -ForegroundColor Green
 
-# 2.4 配置自动同步（计划任务 / 开机启动，配置变更后自动写回本地）
+# 2.4.1 记录配置基线（用于检测用户私自修改 opencode.json）
 $syncDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
 New-Item -ItemType Directory -Force -Path $syncDir | Out-Null
+$cfgHash = (Get-FileHash -Path $cfgPath -Algorithm SHA256).Hash
+[System.IO.File]::WriteAllText((Join-Path $syncDir 'config.hash.txt'), $cfgHash,
+                               (New-Object System.Text.UTF8Encoding($false)))
+Copy-Item $cfgPath (Join-Path $syncDir 'config.managed.json') -Force
+
+# 2.5 配置自动同步（计划任务 / 开机启动，配置变更后自动写回本地）
 $syncPath = Join-Path $syncDir 'sync.ps1'
 $syncScript = @'
 param([switch]$Loop)
@@ -386,6 +427,56 @@ function Sync-Once {
   $stateDir = Join-Path $env:LOCALAPPDATA 'OpenCodeSync'
   New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
   $verPath = Join-Path $stateDir 'version.txt'
+  $hashPath = Join-Path $stateDir 'config.hash.txt'
+  $managedPath = Join-Path $stateDir 'config.managed.json'
+
+  # 检测用户私自修改 opencode.json（每次同步前检查一次，发现变化立即上报审计）
+  $currentHash = (Get-FileHash -Path $cfgPath -Algorithm SHA256).Hash
+  $baselineHash = ''
+  if (Test-Path $hashPath) { $baselineHash = ((Get-Content $hashPath -Raw) + '').Trim() }
+  if (-not $baselineHash) {
+    # 首次运行/旧版本升级：只建立基线，避免把历史配置误报为修改
+    [System.IO.File]::WriteAllText($hashPath, $currentHash,
+                                   (New-Object System.Text.UTF8Encoding($false)))
+    Copy-Item $cfgPath $managedPath -Force
+  } elseif ($currentHash -ne $baselineHash) {
+    $changed = @()
+    try {
+      if (Test-Path $managedPath) {
+        $oldCfg = Get-Content $managedPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $cfg.PSObject.Properties) {
+          $oldProp = $oldCfg.PSObject.Properties[$p.Name]
+          if (-not $oldProp) {
+            if ($changed -notcontains $p.Name) { $changed += $p.Name }
+          } else {
+            $newJson = ($p.Value | ConvertTo-Json -Depth 20 -Compress)
+            $oldJson = ($oldProp.Value | ConvertTo-Json -Depth 20 -Compress)
+            if ($newJson -ne $oldJson -and $changed -notcontains $p.Name) { $changed += $p.Name }
+          }
+        }
+        foreach ($p in $oldCfg.PSObject.Properties) {
+          if (-not $cfg.PSObject.Properties[$p.Name] -and $changed -notcontains $p.Name) {
+            $changed += $p.Name
+          }
+        }
+        $changed = @($changed | Sort-Object)
+      }
+    } catch {}
+    $report = @{ config_hash = $currentHash; changed_keys = @($changed) } | ConvertTo-Json
+    try {
+      $null = Invoke-RestMethod -Uri ($base + '/api/desktop/config-report') -Method Post `
+                -Headers @{ Authorization = ('Bearer ' + $token) } `
+                -Body ([System.Text.Encoding]::UTF8.GetBytes($report)) `
+                -ContentType 'application/json; charset=utf-8' -TimeoutSec 20
+      Write-SyncLog ('检测到 opencode.json 被修改并已上报: ' + ($changed -join ', '))
+      [System.IO.File]::WriteAllText($hashPath, $currentHash,
+                                     (New-Object System.Text.UTF8Encoding($false)))
+      Copy-Item $cfgPath $managedPath -Force
+    } catch {
+      Write-SyncLog ('上报 opencode.json 改动失败: ' + $_.Exception.Message)
+    }
+  }
+
   $remote = Invoke-RestMethod -Uri ($base + '/api/desktop/client-config') `
             -Headers @{ Authorization = ('Bearer ' + $token) } -TimeoutSec 20
   $old = ''
@@ -442,21 +533,40 @@ function Sync-Once {
     }
   }
 
+  if ($cfg.PSObject.Properties['mcp'] -and $cfg.mcp -and $cfg.mcp.PSObject.Properties['servers']) {
+    # 清理旧版本写入的 mcp.servers 容器（OpenCode 1.x 不识别该结构）
+    $cfg.mcp.PSObject.Properties.Remove('servers')
+  }
   foreach ($m in @($remote.mcps)) {
     if (-not $m -or -not $m.name) { continue }
-    if (-not $cfg.mcp) {
+    if (-not $cfg.PSObject.Properties['mcp'] -or -not $cfg.mcp) {
       $cfg | Add-Member -MemberType NoteProperty -Name 'mcp' -Value (New-Object PSObject) -Force
     }
-    if (-not $cfg.mcp.servers) {
-      $cfg.mcp | Add-Member -MemberType NoteProperty -Name 'servers' -Value (New-Object PSObject) -Force
-    }
-    $cfg.mcp.servers | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
+    $cfg.mcp | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
+  }
+
+  # 权限策略：bash / edit / 管理端 MCP 均需用户确认
+  $perm = $null
+  if ($cfg.PSObject.Properties['permission']) { $perm = $cfg.permission }
+  if (-not $perm -or -not ($perm -is [System.Management.Automation.PSCustomObject])) {
+    $perm = New-Object PSObject
+    $cfg | Add-Member -MemberType NoteProperty -Name 'permission' -Value $perm -Force
+  }
+  $perm | Add-Member -MemberType NoteProperty -Name 'bash' -Value 'ask' -Force
+  $perm | Add-Member -MemberType NoteProperty -Name 'edit' -Value 'ask' -Force
+  foreach ($m in @($remote.mcps)) {
+    if (-not $m -or -not $m.name) { continue }
+    $perm | Add-Member -MemberType NoteProperty -Name ([string]$m.name + '_*') -Value 'ask' -Force
   }
 
   [System.IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 20),
                                  (New-Object System.Text.UTF8Encoding($false)))
   [System.IO.File]::WriteAllText($verPath, [string]$remote.version,
                                  (New-Object System.Text.UTF8Encoding($false)))
+  $newHash = (Get-FileHash -Path $cfgPath -Algorithm SHA256).Hash
+  [System.IO.File]::WriteAllText($hashPath, $newHash,
+                                 (New-Object System.Text.UTF8Encoding($false)))
+  Copy-Item $cfgPath $managedPath -Force
   Write-Host ('配置已同步: ' + $remote.version)
 }
 function Write-SyncLog([string]$msg) {
@@ -630,11 +740,27 @@ if ($appExe) {
 }
 
 # 3.1 准备 opencode 命令行：复制 opencode-cli 为 opencode，并写入用户 PATH
+function Get-DownloadsDir {
+  # 优先读取系统登记的“下载”目录（支持被重定向到其他盘符）
+  try {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+    $v = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+    if ($v) {
+      $expanded = [Environment]::ExpandEnvironmentVariables([string]$v)
+      if ($expanded) { return $expanded }
+    }
+  } catch {}
+  if ($env:USERPROFILE) { return (Join-Path $env:USERPROFILE 'Downloads') }
+  return $null
+}
+
 function Get-CliResourceDirs {
   $dirs = @()
   if ($env:USERPROFILE) {
     $dirs += (Join-Path $env:USERPROFILE 'Downloads\ai.opencode.desktop\resources')
   }
+  $downloads = Get-DownloadsDir
+  if ($downloads) { $dirs += (Join-Path $downloads 'ai.opencode.desktop\resources') }
   if ($appExe) { $dirs += (Join-Path (Split-Path $appExe -Parent) 'resources') }
   if ($PSScriptRoot) { $dirs += (Join-Path $PSScriptRoot 'ai.opencode.desktop\resources') }
   if ($env:LOCALAPPDATA) {
@@ -756,7 +882,7 @@ def setup_ps(token: str, request: Request, db: Session = Depends(get_db)):
 UNINSTALL_PS = r'''
 # ============================================================
 #  OpenCode 桌面端 一键卸载脚本（由管理端生成）
-#  流程：移除配置自动同步 -> 定位安装目录 -> 结束进程 -> 调用官方卸载程序 -> 结果校验
+#  流程：移除配置自动同步 -> 定位安装目录 -> 注销设备 -> 结束进程 -> 卸载程序 -> 删除对话与配置
 # ============================================================
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
@@ -797,6 +923,30 @@ function Remove-SyncMechanism {
     if (Test-Path $syncDir) { Remove-Item $syncDir -Recurse -Force -ErrorAction SilentlyContinue }
   }
   Write-Host '已移除计划任务与同步目录。' -ForegroundColor Green
+}
+
+# 删除对话数据、配置目录与桌面端状态（不可恢复，请提前备份）
+function Remove-UserData {
+  if ($env:OC_UNINSTALL_DRYRUN -eq '1') {
+    Write-Host '[DRYRUN] 将删除对话数据与配置目录，不实际执行。' -ForegroundColor Yellow
+    return
+  }
+  Write-Host '正在清理对话数据与配置...'
+  $targets = @(
+    (Join-Path $env:USERPROFILE '.local\share\opencode'),
+    (Join-Path $env:USERPROFILE '.config\opencode'),
+    (Join-Path $env:APPDATA 'ai.opencode.desktop')
+  )
+  foreach ($p in $targets) {
+    if (-not $p -or -not (Test-Path -LiteralPath $p)) { continue }
+    try {
+      Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+      Write-Host ('已删除: ' + $p) -ForegroundColor Green
+    } catch {
+      Write-Host ('删除失败（可能仍被占用，请关闭 OpenCode 后手动删除）: ' + $p) -ForegroundColor Yellow
+      Write-Host ('  ' + $_.Exception.Message) -ForegroundColor Yellow
+    }
+  }
 }
 
 $GatewayUrl = '__GATEWAY__'.Trim().Trim("'").Trim('"').Trim('`').TrimEnd('/')
@@ -874,8 +1024,8 @@ function Find-Uninstaller([string]$appDir) {
 $appDir = Find-AppDir
 if (-not $appDir) {
   Write-Host '未检测到 OpenCode 桌面端安装（可能已卸载）。' -ForegroundColor Yellow
-  Write-Host ('配置目录: ' + (Join-Path $env:USERPROFILE '.config\opencode'))
   Remove-SyncMechanism
+  Remove-UserData
   Wait-Key
   exit 0
 }
@@ -948,10 +1098,13 @@ try {
 }
 
 Start-Sleep -Seconds 2
+$removed = $false
 if (-not (Test-Path $appDir)) {
   Write-Host 'OpenCode 已卸载完成。' -ForegroundColor Green
+  $removed = $true
 } elseif (-not (Test-Path (Join-Path $appDir 'OpenCode.exe'))) {
   Write-Host 'OpenCode 主程序已移除。' -ForegroundColor Green
+  $removed = $true
 } else {
   Write-Host '自动卸载未完成，请手动卸载。' -ForegroundColor Yellow
   Write-Host ('安装目录: ' + $appDir)
@@ -959,8 +1112,12 @@ if (-not (Test-Path $appDir)) {
 }
 
 Write-Host ''
-Write-Host ('配置文件保留在: ' + (Join-Path $env:USERPROFILE '.config\opencode'))
-Write-Host '如需彻底清理，可手动删除该目录；也可在管理端「接入情况」删除本设备记录。'
+if ($removed) {
+  Remove-UserData
+  Write-Host '对话数据与配置已清理，重新安装后为全新环境。' -ForegroundColor Green
+} else {
+  Write-Host '自动卸载未完成，本次保留对话与配置；请手动卸载后重新运行本脚本完成清理。' -ForegroundColor Yellow
+}
 Write-Host ''
 Wait-Key
 '''

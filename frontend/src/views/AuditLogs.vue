@@ -58,6 +58,7 @@ function fmtTime(ts) { return dayjs(ts * 1000).format('YYYY-MM-DD HH:mm:ss') }
 
 function actionTag(a) {
   if (a.includes('FAILED')) return 'danger'
+  if (a === 'CLIENT_CONFIG_MODIFIED') return 'danger'
   if (a === 'LOGIN' || a === 'REGISTER' || a === 'USER_CREATE') return 'success'
   if (a.startsWith('USER') || a === 'SETTINGS_UPDATE' || a === 'DEVICE_DELETE') return 'warning'
   return 'info'

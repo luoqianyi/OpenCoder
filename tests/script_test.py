@@ -78,8 +78,14 @@ assert os.path.exists(agents), "AGENTS.md 未生成"
 assert "E2E 系统提示词" in open(agents, encoding="utf-8").read()
 assert os.path.exists(os.path.join(tmp_home, ".config", "opencode", "skills",
                                    "e2e-skill", "SKILL.md")), "Skill 未下发"
-assert cfg.get("mcp", {}).get("servers", {}).get("e2e-mcp"), "MCP 未合并"
-print("=== opencode.json 校验通过 ===")
+mcp = cfg.get("mcp", {})
+assert mcp.get("e2e-mcp"), "MCP 未合并"
+assert "servers" not in mcp, f"MCP 仍是 mcp.servers 结构: {mcp}"
+perm = cfg.get("permission", {})
+assert perm.get("bash") == "ask", f"bash 权限错误: {perm}"
+assert perm.get("edit") == "ask", f"edit 权限错误: {perm}"
+assert perm.get("e2e-mcp_*") == "ask", f"MCP 权限错误: {perm}"
+print("=== opencode.json 校验通过（1.x MCP 结构 + permission） ===")
 print(json.dumps(cfg, ensure_ascii=False, indent=2)[:600])
 
 # 设备已注册
@@ -108,6 +114,29 @@ with open(cfg_path, encoding="utf-8-sig") as f:
 assert cfg2["theme"] == "dark", "原配置丢失！"
 assert cfg2["provider"]["other"]["options"]["apiKey"] == "keep-me", "原 provider 丢失！"
 assert cfg2["provider"]["iwk"]["options"]["apiKey"].startswith("dev-"), "iwk 未写入！"
+assert cfg2["mcp"].get("e2e-mcp") and "servers" not in cfg2["mcp"], "重跑后 MCP 结构错误"
+assert cfg2["permission"].get("bash") == "ask", "重跑后权限丢失"
 print("=== 合并已有配置校验通过（theme/other provider 保留，iwk 更新） ===")
+
+# 私改检测：修改 opencode.json 后运行同步脚本，应在管理端生成审计日志
+cfg2["permission"]["bash"] = "allow"
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg2, f, ensure_ascii=False)
+
+sync_result = subprocess.run(
+    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", sync_ps],
+    env=env, capture_output=True, text=True, timeout=120,
+    encoding="utf-8", errors="replace")
+assert sync_result.returncode == 0, sync_result.stderr[-800:]
+print("=== 同步脚本输出 ===")
+print(sync_result.stdout[-1200:])
+
+r = admin.get("/api/admin/audit-logs", params={"action": "CLIENT_CONFIG_MODIFIED"})
+items = r.json()["items"]
+assert items, "未生成 opencode.json 私改审计日志"
+hit = next((x for x in items if "PC-SCRIPT-TEST" in x.get("detail", "")), None)
+assert hit, f"审计日志中未找到本设备: {items}"
+assert "permission" in hit["detail"], f"审计详情缺少变更字段: {hit}"
+print("=== opencode.json 私改检测与审计上报校验通过 ===")
 print()
 print("ALL SCRIPT TESTS PASSED")
