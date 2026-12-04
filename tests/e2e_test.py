@@ -392,6 +392,8 @@ r = c.get("/api/desktop/setup-ps", params={"token": reg})
 check("setup ps by reg token", r.status_code == 200 and "#PS:BEGIN" in r.text
       and "api/devices/register" in r.text
       and "install_mode = 'desktop'" in r.text
+      and "DisallowStartIfOnBatteries" in r.text
+      and "sync-hidden.vbs" in r.text and "wscript.exe" in r.text
       and "opencode-cli" in r.text and "OC_SKIP_PATH_SETUP" in r.text, r.text[:200])
 r = c.get("/api/desktop/setup-ps", params={"token": "invalid"})
 check("setup ps rejects invalid token", r.status_code == 401, r.text)
