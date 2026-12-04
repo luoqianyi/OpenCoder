@@ -591,7 +591,33 @@ if ($Loop) {
 if ($env:OC_SKIP_SYNC_TASK -eq '1') {
   Write-Host '测试模式：已跳过注册自动同步任务'
 } else {
-  $taskCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $syncPath + '"'
+  $startup = [Environment]::GetFolderPath('Startup')
+  if (-not $startup -and $env:APPDATA) {
+    $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+  }
+
+  # 清理旧版本遗留的启动项循环和旧任务，避免重复同步以及定时弹窗
+  if ($startup) {
+    $oldVbs = Join-Path $startup 'OpenCodeConfigSync.vbs'
+    if (Test-Path $oldVbs) { Remove-Item $oldVbs -Force -ErrorAction SilentlyContinue }
+  }
+  try {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine -like '*OpenCodeSync*sync.ps1*' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  foreach ($tn in @('OpenCodeConfigSync', 'OpenCodeConfigSyncLogon')) {
+    try { schtasks /End /TN $tn 2>$null | Out-Null } catch {}
+    try { schtasks /Delete /F /TN $tn 2>$null | Out-Null } catch {}
+  }
+
+  # 计划任务通过 VBS 包装启动，避免每 10 分钟闪出 PowerShell 控制台窗口
+  $syncHidden = Join-Path $syncDir 'sync-hidden.vbs'
+  $hiddenContent = 'Set s = CreateObject("WScript.Shell")' + "`r`n" +
+    's.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""' + $syncPath + '""", 0, False'
+  [System.IO.File]::WriteAllText($syncHidden, $hiddenContent, [System.Text.Encoding]::ASCII)
+  $taskCmd = 'wscript.exe "' + $syncHidden + '"'
+
   $scheduled = $false
   try {
     schtasks /Create /F /SC MINUTE /MO 10 /TN 'OpenCodeConfigSync' /TR $taskCmd 2>$null | Out-Null
@@ -601,15 +627,30 @@ if ($env:OC_SKIP_SYNC_TASK -eq '1') {
     }
   } catch { $scheduled = $false }
   if ($scheduled) {
-    Write-Host '已注册计划任务：登录时 + 每 10 分钟自动同步配置'
+    # 默认计划任务在“使用电池”时不会启动，这里改为电池供电也运行，并补跑错过的周期
+    foreach ($tn in @('OpenCodeConfigSync', 'OpenCodeConfigSyncLogon')) {
+      try {
+        $task = Get-ScheduledTask -TaskName $tn -ErrorAction Stop
+        $task.Settings.DisallowStartIfOnBatteries = $false
+        $task.Settings.StopIfGoingOnBatteries = $false
+        $task.Settings.StartWhenAvailable = $true
+        Set-ScheduledTask -TaskName $tn -Settings $task.Settings | Out-Null
+      } catch {}
+    }
+    Write-Host '已注册计划任务：登录时 + 每 10 分钟自动同步配置（电池供电时也运行）'
   } else {
-    $startup = [Environment]::GetFolderPath('Startup')
-    $vbs = Join-Path $startup 'OpenCodeConfigSync.vbs'
-    $vbsContent = 'Set s = CreateObject("WScript.Shell")' + "`r`n" +
-      's.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""' + $syncPath + '"" -Loop", 0, False'
-    [System.IO.File]::WriteAllText($vbs, $vbsContent, [System.Text.Encoding]::ASCII)
-    try { Start-Process -FilePath 'wscript.exe' -ArgumentList @($vbs) -WindowStyle Hidden } catch {}
-    Write-Host '计划任务不可用，已改为登录时启动后台同步（每 10 分钟）' -ForegroundColor Yellow
+    if (-not $startup) {
+      Write-Host '计划任务与启动项目录均不可用，跳过自动同步任务注册。' -ForegroundColor Yellow
+    } else {
+      # 计划任务不可用时的兜底：启动项 + 隐藏的 PowerShell 循环
+      $vbs = Join-Path $startup 'OpenCodeConfigSync.vbs'
+      $vbsContent = 'Set s = CreateObject("WScript.Shell")' + "`r`n" +
+        's.Run "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""' + $syncPath + '"" -Loop", 0, False'
+      [System.IO.File]::WriteAllText($vbs, $vbsContent, [System.Text.Encoding]::ASCII)
+      # 路径含空格（Start Menu）时必须加引号，否则 WSH 会报“没有文件扩展名”
+      try { Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') -WindowStyle Hidden } catch {}
+      Write-Host '计划任务不可用，已改为登录时启动后台同步（每 10 分钟）' -ForegroundColor Yellow
+    }
   }
   try { & powershell -NoProfile -ExecutionPolicy Bypass -File $syncPath } catch {}
 }
