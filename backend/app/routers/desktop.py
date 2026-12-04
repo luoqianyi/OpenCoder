@@ -744,17 +744,37 @@ function Get-OpenCodeInstallDirs {
       }
     } catch {}
   }
+  # 通用扫描：安装目录名可能随版本变化（如 ai.opencode.desktop / @opencode-aidesktop）
+  foreach ($root in @((Join-Path $env:LOCALAPPDATA 'Programs'), $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if (-not $root -or -not (Test-Path $root)) { continue }
+    try {
+      Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like '*opencode*' } |
+        ForEach-Object { $dirs += $_.FullName }
+    } catch {}
+  }
   return @($dirs | Where-Object { $_ } | Select-Object -Unique)
 }
 
 function Find-OpenCodeApp {
-  foreach ($dir in (Get-OpenCodeInstallDirs)) {
+  $installDirs = @(Get-OpenCodeInstallDirs)
+  foreach ($dir in $installDirs) {
     foreach ($name in @('OpenCode.exe', 'ai.opencode.desktop.exe')) {
       try {
         $candidate = Join-Path $dir $name
         if (Test-Path -LiteralPath $candidate) { return $candidate }
       } catch {}
     }
+  }
+  # 可执行文件名可能随版本变化：匹配 *opencode*.exe，排除卸载器/提权器/CLI/更新器
+  foreach ($dir in $installDirs) {
+    try {
+      $hit = Get-ChildItem -LiteralPath $dir -File -Filter '*opencode*.exe' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike 'Uninstall*' -and $_.Name -notlike '*elevate*' -and
+                       $_.Name -notlike '*cli*' -and $_.Name -notlike '*updater*' } |
+        Sort-Object Length -Descending | Select-Object -First 1
+      if ($hit) { return $hit.FullName }
+    } catch {}
   }
   # 兜底：在常见根目录下扫描两层子目录，兼容 PowerShell 5.1（不支持 -Depth）
   $roots = @()
@@ -1006,6 +1026,7 @@ function Get-CliSearchRoots {
   if ($appExe) { $dirs += (Join-Path (Split-Path $appExe -Parent) 'resources') }
   foreach ($d in (Get-OpenCodeInstallDirs)) {
     $dirs += (Join-Path $d 'resources')
+    $dirs += (Join-Path $d 'resources\app.asar.unpacked')
     $dirs += $d
   }
   if ($PSScriptRoot) { $dirs += (Join-Path $PSScriptRoot 'ai.opencode.desktop\resources') }
@@ -1016,6 +1037,7 @@ function Get-CliSearchRoots {
 
 function Find-CliSource {
   param([string[]]$Roots)
+  # 1) 常见固定位置
   foreach ($root in $Roots) {
     if (-not $root) { continue }
     foreach ($rel in @('opencode-cli.exe', 'opencode-cli', 'resources\opencode-cli.exe', 'resources\opencode-cli')) {
@@ -1025,23 +1047,24 @@ function Find-CliSource {
       } catch {}
     }
   }
-  # 兜底：在候选根目录下再找两层子目录（兼容 PowerShell 5.1，不支持 -Depth）
+  # 2) 递归查找 opencode-cli*：新版可能把 CLI 打包在 app.asar.unpacked 等深层目录
   foreach ($root in $Roots) {
     if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
-    $level1 = @()
-    try { $level1 = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) } catch {}
-    foreach ($d1 in $level1) {
-      foreach ($n in @('opencode-cli.exe', 'opencode-cli')) {
-        try { $c = Join-Path $d1 $n; if (Test-Path -LiteralPath $c) { return $c } } catch {}
-      }
-      $level2 = @()
-      try { $level2 = @(Get-ChildItem -LiteralPath $d1 -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) } catch {}
-      foreach ($d2 in $level2) {
-        foreach ($n in @('opencode-cli.exe', 'opencode-cli')) {
-          try { $c = Join-Path $d2 $n; if (Test-Path -LiteralPath $c) { return $c } } catch {}
-        }
-      }
-    }
+    try {
+      $hit = Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'opencode-cli*' -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+      if ($hit) { return $hit.FullName }
+    } catch {}
+  }
+  # 3) 兜底：部分版本 CLI 直接命名为 opencode
+  foreach ($root in $Roots) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+    try {
+      $hit = Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'opencode*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'opencode.exe' -or $_.Name -eq 'opencode' } |
+        Select-Object -First 1
+      if ($hit) { return $hit.FullName }
+    } catch {}
   }
   return $null
 }
@@ -1052,15 +1075,35 @@ $cliDir = $null
 $cliSrc = Find-CliSource -Roots $cliRoots
 if ($cliSrc) {
   try {
-    $cliDir = Split-Path $cliSrc -Parent
-    $dest = Join-Path $cliDir 'opencode.exe'
+    # 统一放到安装目录的 resources 下，并保证 opencode-cli 与 opencode 同时存在
+    $targetDir = $null
+    if ($appExe) { $targetDir = Join-Path (Split-Path $appExe -Parent) 'resources' }
+    if (-not $targetDir -or -not (Test-Path -LiteralPath $targetDir)) {
+      $targetDir = Split-Path $cliSrc -Parent
+    }
+    if (-not (Test-Path -LiteralPath $targetDir)) {
+      New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    }
+    $srcName = Split-Path $cliSrc -Leaf
+    $cliPath = $null
+    if ($srcName -like 'opencode-cli*') {
+      $cliPath = Join-Path $targetDir 'opencode-cli.exe'
+      if (-not (Test-Path -LiteralPath $cliPath)) {
+        Copy-Item -LiteralPath $cliSrc -Destination $cliPath -Force
+        Write-Host ('已复制命令行: ' + $cliSrc + ' -> ' + $cliPath) -ForegroundColor Green
+      }
+    }
+    $dest = Join-Path $targetDir 'opencode.exe'
     if (-not (Test-Path -LiteralPath $dest)) {
-      Copy-Item -LiteralPath $cliSrc -Destination $dest -Force
-      Write-Host ('已复制命令行: ' + $cliSrc + ' -> ' + $dest) -ForegroundColor Green
+      $from = $cliSrc
+      if ($cliPath) { $from = $cliPath }
+      Copy-Item -LiteralPath $from -Destination $dest -Force
+      Write-Host ('已复制命令行: ' + $from + ' -> ' + $dest) -ForegroundColor Green
     } else {
       Write-Host ('命令行已存在: ' + $dest)
     }
     $cliDest = $dest
+    $cliDir = $targetDir
   } catch {
     Write-Host ('准备命令行失败: ' + $_.Exception.Message) -ForegroundColor Yellow
   }
@@ -1076,8 +1119,18 @@ if ($cliSrc) {
 
 if (-not $cliDest) {
   Write-Host '未找到 opencode-cli，已跳过命令行准备（不影响桌面端使用）。' -ForegroundColor Yellow
-  Write-Host '已搜索以下目录（若桌面端装在其他位置，请确认其中包含 opencode-cli.exe）：' -ForegroundColor Yellow
+  Write-Host '已搜索以下目录：' -ForegroundColor Yellow
   foreach ($d in $cliRoots) { Write-Host ('  ' + $d) }
+  if ($appExe) {
+    $resDir = Join-Path (Split-Path $appExe -Parent) 'resources'
+    if (Test-Path -LiteralPath $resDir) {
+      Write-Host ('resources 目录内容（' + $resDir + '）：') -ForegroundColor Yellow
+      try {
+        Get-ChildItem -LiteralPath $resDir -ErrorAction SilentlyContinue |
+          ForEach-Object { Write-Host ('  ' + $_.Name) }
+      } catch {}
+    }
+  }
 } elseif ($env:OC_SKIP_PATH_SETUP -eq '1') {
   Write-Host '测试模式：已跳过 PATH 环境变量写入'
 } else {
