@@ -2,7 +2,10 @@
 .env
 .env.*
 !.env.example
-data/
+data/*
+# 例外：一键安装整包（安装包 + CLI）与校验文件随仓库分发
+!data/opencode-bundle.zip
+!data/opencode-bundle.sig
 backend/data/
 *.db
 *.sqlite
