@@ -388,12 +388,22 @@ check("installer package by reg token", head[:2] == b"MZ" and total > 100 * 1024
       f"head={head[:2]} len={total} expect={EXE_SIZE}")
 r = c.get("/api/desktop/package", params={"token": "invalid"})
 check("package rejects invalid token", r.status_code == 401, r.text)
+r = c.get("/api/desktop/package-meta", params={"token": reg})
+meta = r.json() if r.status_code == 200 else {}
+meta_ok = (r.status_code == 200 and meta.get("size") == total
+           and len(meta.get("sha256", "")) == 64)
+check("package meta by reg token", meta_ok, r.text[:200])
+r = c.get("/api/desktop/package-meta", params={"token": "invalid"})
+check("package meta rejects invalid token", r.status_code == 401, r.text)
 r = c.get("/api/desktop/setup-ps", params={"token": reg})
 check("setup ps by reg token", r.status_code == 200 and "#PS:BEGIN" in r.text
       and "api/devices/register" in r.text
       and "install_mode = 'desktop'" in r.text
       and "DisallowStartIfOnBatteries" in r.text
       and "sync-hidden.vbs" in r.text and "wscript.exe" in r.text
+      and "package-meta" in r.text and "Stop-OpenCodeProcesses" in r.text
+      and "-Verb RunAs" in r.text and "WindowsBuiltInRole" in r.text
+      and "Get-OpenCodeInstallDirs" in r.text and "Find-CliSource" in r.text
       and "opencode-cli" in r.text and "OC_SKIP_PATH_SETUP" in r.text, r.text[:200])
 r = c.get("/api/desktop/setup-ps", params={"token": "invalid"})
 check("setup ps rejects invalid token", r.status_code == 401, r.text)
@@ -424,7 +434,8 @@ r = c.get("/api/desktop/uninstall-ps", params={"token": reg})
 check("uninstall ps by reg token", r.status_code == 200 and "OpenCode 卸载" in r.text
       and "Remove-UserData" in r.text
       and ".local\\share\\opencode" in r.text
-      and "ai.opencode.desktop" in r.text, r.text[:200])
+      and "ai.opencode.desktop" in r.text
+      and "-Verb RunAs" in r.text and "WindowsBuiltInRole" in r.text, r.text[:200])
 r = c.get("/api/desktop/uninstall-ps", params={"token": "invalid"})
 check("uninstall ps rejects invalid token", r.status_code == 401, r.text)
 
