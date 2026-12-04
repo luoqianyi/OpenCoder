@@ -395,6 +395,30 @@ meta_ok = (r.status_code == 200 and meta.get("size") == total
 check("package meta by reg token", meta_ok, r.text[:200])
 r = c.get("/api/desktop/package-meta", params={"token": "invalid"})
 check("package meta rejects invalid token", r.status_code == 401, r.text)
+# CLI 元信息：未下发时 available=False；下发后可按注册码下载并校验 SHA256
+r = c.get("/api/desktop/cli-meta", params={"token": reg})
+cli_meta = r.json() if r.status_code == 200 else {}
+check("cli meta by reg token", r.status_code == 200 and "available" in cli_meta, r.text[:200])
+r = c.get("/api/desktop/cli-meta", params={"token": "invalid"})
+check("cli meta rejects invalid token", r.status_code == 401, r.text)
+# 整包：元信息与下载（安装包 + CLI + IDE 插件一次到位）
+r = c.get("/api/desktop/bundle-meta", params={"token": reg})
+bmeta = r.json() if r.status_code == 200 else {}
+check("bundle meta by reg token", r.status_code == 200 and bmeta.get("size", 0) > 100 * 1024 * 1024
+      and len(bmeta.get("sha256", "")) == 64 and "opencode-desktop-win-x64.exe" in bmeta.get("files", []),
+      r.text[:200])
+r = c.get("/api/desktop/bundle-meta", params={"token": "invalid"})
+check("bundle meta rejects invalid token", r.status_code == 401, r.text)
+r = c.get("/api/desktop/bundle", params={"token": reg})
+check("bundle download by reg token", r.status_code == 200 and r.content[:2] == b"PK"
+      and len(r.content) == bmeta.get("size"), f"len={len(r.content)}")
+if cli_meta.get("available"):
+    r = c.get("/api/desktop/cli", params={"token": reg})
+    check("cli download by reg token", r.status_code == 200
+          and len(r.content) == cli_meta.get("size"), f"len={len(r.content)}")
+else:
+    r = c.get("/api/desktop/cli", params={"token": reg})
+    check("cli download 404 when not deployed", r.status_code == 404, r.text)
 r = c.get("/api/desktop/setup-ps", params={"token": reg})
 check("setup ps by reg token", r.status_code == 200 and "#PS:BEGIN" in r.text
       and "api/devices/register" in r.text
@@ -404,6 +428,7 @@ check("setup ps by reg token", r.status_code == 200 and "#PS:BEGIN" in r.text
       and "package-meta" in r.text and "Stop-OpenCodeProcesses" in r.text
       and "-Verb RunAs" in r.text and "WindowsBuiltInRole" in r.text
       and "Get-OpenCodeInstallDirs" in r.text and "Find-CliSource" in r.text
+      and "Remove-OpenCodeInstallation" in r.text and "cli-meta" in r.text
       and "opencode-cli" in r.text and "OC_SKIP_PATH_SETUP" in r.text, r.text[:200])
 r = c.get("/api/desktop/setup-ps", params={"token": "invalid"})
 check("setup ps rejects invalid token", r.status_code == 401, r.text)

@@ -9,6 +9,8 @@ DB_PATH = DATA_DIR / "app.db"
 # 数据库连接串；留空则回退到 SQLite（本地开发/测试），部署时由 compose 注入 PostgreSQL
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 EXE_PATH = DATA_DIR / "opencode-desktop-win-x64.exe"
+# OpenCode 命令行（CLI）：桌面端安装包未携带时由管理端单独下发，脚本写入安装目录 resources
+CLI_PATH = DATA_DIR / "opencode-cli.exe"
 # IDE 插件安装包目录（部署时放入 data/plugins，或通过 PLUGINS_DIR 指定）
 PLUGINS_DIR = Path(os.getenv("PLUGINS_DIR", str(DATA_DIR / "plugins")))
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent

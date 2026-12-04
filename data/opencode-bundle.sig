@@ -1,0 +1,1 @@
+(('opencode-desktop-win-x64.exe', 126352864, 1796019340), ('opencode-cli.exe', 179998248, 1796379398), ('opencode-sidecar-0.2.0.vsix', 270806, 1796197374), ('opencode-plugin-gui-only-26.9.2910.zip', 7287311, 1796197375))

@@ -1,14 +1,16 @@
 import hashlib
 import json
-
 import logging
+import threading
+import zipfile
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from ..audit import audit, available_models, config_version, get_settings
-from ..config import EXE_PATH, PLUGINS_DIR, PROJECT_ROOT, REG_TOKEN_DAYS
+from ..config import CLI_PATH, DATA_DIR, EXE_PATH, PLUGINS_DIR, PROJECT_ROOT, REG_TOKEN_DAYS
 from ..deps import get_client_ip, get_current_user, get_db
 from ..models import Device, User
 from ..schemas import ConfigReportIn
@@ -103,6 +105,23 @@ def download_exe(request: Request, user: User = Depends(get_current_user),
 
 
 _INSTALLER_HASH_CACHE: dict = {}
+_CLI_HASH_CACHE: dict = {}
+
+
+def _sha256_cached(path, cache: dict) -> str:
+    """按 (路径, 大小, mtime) 缓存文件 SHA256，避免每次请求重复计算。"""
+    st = path.stat()
+    key = (str(path), st.st_size, int(st.st_mtime))
+    digest = cache.get(key)
+    if not digest:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        cache.clear()  # 只保留当前文件的哈希
+        cache[key] = digest
+    return digest
 
 
 def _installer_meta() -> dict:
@@ -110,32 +129,125 @@ def _installer_meta() -> dict:
     if not EXE_PATH.is_file():
         raise HTTPException(status_code=404,
                             detail="安装包未就绪：请将 opencode-desktop-win-x64.exe 放入服务端 data 目录")
-    st = EXE_PATH.stat()
-    key = (str(EXE_PATH), st.st_size, int(st.st_mtime))
-    digest = _INSTALLER_HASH_CACHE.get(key)
-    if not digest:
-        h = hashlib.sha256()
-        with EXE_PATH.open("rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        digest = h.hexdigest()
-        _INSTALLER_HASH_CACHE.clear()  # 只保留当前安装包的哈希
-        _INSTALLER_HASH_CACHE[key] = digest
-    return {"filename": "opencode-desktop-win-x64.exe", "size": st.st_size, "sha256": digest}
+    return {"filename": "opencode-desktop-win-x64.exe", "size": EXE_PATH.stat().st_size,
+            "sha256": _sha256_cached(EXE_PATH, _INSTALLER_HASH_CACHE)}
+
+
+def _cli_meta():
+    """CLI 元信息；未下发时返回 available=False，脚本据此跳过 CLI 准备。"""
+    if not CLI_PATH.is_file():
+        return {"available": False, "filename": "opencode-cli.exe", "size": 0, "sha256": ""}
+    return {"available": True, "filename": "opencode-cli.exe", "size": CLI_PATH.stat().st_size,
+            "sha256": _sha256_cached(CLI_PATH, _CLI_HASH_CACHE)}
+
+
+def _reg_token_user(token: str, request: Request, db: Session, what: str) -> User:
+    """注册码鉴权（一键安装脚本内不保存会话令牌）。"""
+    ip = get_client_ip(request)
+    payload = decode_token(token)
+    if not payload or payload.get("purpose") != "device_register":
+        log.warning("%s被拒绝: 注册码无效 ip=%s", what, ip)
+        raise HTTPException(status_code=401, detail="注册码无效或已过期，请重新下载安装脚本")
+    user = db.get(User, int(payload["sub"]))
+    if not user or user.status != "active":
+        log.warning("%s被拒绝: 账号不可用 ip=%s", what, ip)
+        raise HTTPException(status_code=403, detail="账号不可用")
+    return user
 
 
 @router.get("/package-meta")
 def package_meta(token: str, request: Request, db: Session = Depends(get_db)):
     """安装包大小与 SHA256（注册码鉴权）：脚本据此判断是否复用本地安装包、下载是否完整。"""
-    ip = get_client_ip(request)
-    payload = decode_token(token)
-    if not payload or payload.get("purpose") != "device_register":
-        log.warning("安装包元信息被拒绝: 注册码无效 ip=%s", ip)
-        raise HTTPException(status_code=401, detail="注册码无效或已过期，请重新下载安装脚本")
-    user = db.get(User, int(payload["sub"]))
-    if not user or user.status != "active":
-        raise HTTPException(status_code=403, detail="账号不可用")
+    _reg_token_user(token, request, db, "安装包元信息")
     return _installer_meta()
+
+
+@router.get("/cli-meta")
+def cli_meta(token: str, request: Request, db: Session = Depends(get_db)):
+    """CLI 元信息（注册码鉴权）：桌面端安装包未携带 opencode-cli.exe 时由管理端单独下发。"""
+    _reg_token_user(token, request, db, "CLI 元信息")
+    return _cli_meta()
+
+
+@router.get("/cli")
+def download_cli(token: str, request: Request, db: Session = Depends(get_db)):
+    """下载 OpenCode 命令行（注册码鉴权），脚本写入安装目录 resources。"""
+    user = _reg_token_user(token, request, db, "CLI 下载")
+    if not CLI_PATH.is_file():
+        raise HTTPException(status_code=404,
+                            detail="CLI 未就绪：请将 opencode-cli.exe 放入服务端 data 目录")
+    audit(db, user=user, action="CLI_DOWNLOAD", detail="一键安装脚本下载 OpenCode 命令行",
+          ip=get_client_ip(request))
+    return FileResponse(CLI_PATH, filename="opencode-cli.exe", media_type="application/octet-stream")
+
+
+# ---------- 整包（安装包 + CLI）一次性下发 ----------
+BUNDLE_NAME = "opencode-bundle.zip"
+_BUNDLE_HASH_CACHE: dict = {}
+_BUNDLE_LOCK = threading.Lock()
+
+
+def _bundle_sources() -> list[tuple[str, Path]]:
+    """整包内容：桌面端安装包与 CLI（存在时）。"""
+    items: list[tuple[str, Path]] = []
+    if EXE_PATH.is_file():
+        items.append(("opencode-desktop-win-x64.exe", EXE_PATH))
+    if CLI_PATH.is_file():
+        items.append(("opencode-cli.exe", CLI_PATH))
+    return items
+
+
+def _bundle_path() -> Path:
+    return DATA_DIR / BUNDLE_NAME
+
+
+def _ensure_bundle() -> Path:
+    """直接使用 data 目录下已生成的整包；仅在缺失时才生成一次。
+
+    需要重建时删除 data/opencode-bundle.zip 即可（不会被每次下载重新压缩）。
+    """
+    out = _bundle_path()
+    if out.is_file():
+        return out
+    items = _bundle_sources()
+    if not items:
+        raise HTTPException(status_code=404, detail="安装包未就绪：请将 opencode-desktop-win-x64.exe 放入服务端 data 目录")
+    with _BUNDLE_LOCK:
+        if out.is_file():
+            return out
+        tmp = out.with_suffix(".tmp")
+        log.info("生成整包（极致压缩）: %d 个文件", len(items))
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as zf:
+            for name, p in items:
+                zf.write(p, arcname=name)
+        tmp.replace(out)
+        _BUNDLE_HASH_CACHE.clear()
+        log.info("整包生成完成: %s (%.1f MB)", out, out.stat().st_size / 1048576)
+    return out
+
+
+def _bundle_meta() -> dict:
+    path = _ensure_bundle()
+    names = [name for name, _ in _bundle_sources()]
+    return {"filename": BUNDLE_NAME, "size": path.stat().st_size,
+            "sha256": _sha256_cached(path, _BUNDLE_HASH_CACHE), "files": names}
+
+
+@router.get("/bundle-meta")
+def bundle_meta(token: str, request: Request, db: Session = Depends(get_db)):
+    """整包元信息（注册码鉴权）：大小、SHA256 与包含的文件。"""
+    _reg_token_user(token, request, db, "整包元信息")
+    return _bundle_meta()
+
+
+@router.get("/bundle")
+def download_bundle(token: str, request: Request, db: Session = Depends(get_db)):
+    """一次性下载整包（安装包 + CLI），脚本解压后本地安装。"""
+    user = _reg_token_user(token, request, db, "整包下载")
+    path = _ensure_bundle()
+    audit(db, user=user, action="BUNDLE_DOWNLOAD", detail="一键安装脚本下载整包",
+          ip=get_client_ip(request))
+    return FileResponse(path, filename=BUNDLE_NAME, media_type="application/zip")
 
 
 @router.get("/package")
@@ -825,15 +937,172 @@ function Show-InstallDiagnostics {
   Write-Host '  常见原因：安装包损坏、OpenCode 正在运行、需要管理员权限、磁盘空间不足。'
 }
 
+# 重装前彻底清理：卸载旧版并删除残留，避免“少了文件、删不干净”
+function Remove-OpenCodeInstallation {
+  param([string]$AppExe)
+  if ($env:OC_KEEP_EXISTING -eq '1') {
+    Write-Host '已按 OC_KEEP_EXISTING=1 保留现有安装，跳过卸载清理。' -ForegroundColor Yellow
+    return
+  }
+  Stop-OpenCodeProcesses
+  Start-Sleep -Seconds 1
+  $appDir = $null
+  if ($AppExe) { $appDir = Split-Path $AppExe -Parent }
+  # 1) 调用官方卸载程序（静默）
+  if ($appDir) {
+    $uninstaller = $null
+    try {
+      $uninstaller = Get-ChildItem -LiteralPath $appDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'Uninstall*' -and ($_.Extension -in '.exe', '.cmd', '.bat') } |
+        Select-Object -First 1
+    } catch {}
+    if (-not $uninstaller) {
+      $norm = $appDir.TrimEnd('\')
+      foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                         'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                         'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+        try {
+          foreach ($a in @(Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+                           Where-Object { $_.UninstallString -and $_.InstallLocation -and
+                                          ([string]$_.InstallLocation).TrimEnd('\') -eq $norm })) {
+            $p = ([string]$a.UninstallString).Trim()
+            if ($p.StartsWith('"')) { $end = $p.IndexOf('"', 1); if ($end -gt 0) { $uninstaller = $p.Substring(1, $end - 1) } }
+            else { $uninstaller = ($p -split '\s+')[0] }
+            if ($uninstaller) { break }
+          }
+        } catch {}
+        if ($uninstaller) { break }
+      }
+    }
+    if ($uninstaller) {
+      Write-Host ('正在卸载旧版本: ' + $uninstaller) -ForegroundColor Cyan
+      try { Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -ErrorAction SilentlyContinue } catch {
+        try { Start-Process -FilePath $uninstaller -Wait } catch {}
+      }
+      Start-Sleep -Seconds 2
+    }
+  }
+  # 2) 删除残留目录与缓存
+  $targets = @()
+  if ($env:APPDATA) {
+    $targets += (Join-Path $env:APPDATA 'ai.opencode.desktop')
+  }
+  if ($env:LOCALAPPDATA) {
+    $targets += (Join-Path $env:LOCALAPPDATA 'ai.opencode.desktop')
+    $targets += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop')
+    $targets += (Join-Path $env:LOCALAPPDATA 'Programs\OpenCode')
+  }
+  if ($appDir) { $targets += $appDir }
+  foreach ($p in ($targets | Where-Object { $_ } | Select-Object -Unique)) {
+    if (Test-Path -LiteralPath $p) {
+      try {
+        Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+        Write-Host ('已清理: ' + $p) -ForegroundColor Green
+      } catch {
+        Write-Host ('清理失败（可能被占用）: ' + $p) -ForegroundColor Yellow
+      }
+    }
+  }
+  # 3) 删除本地缓存的旧安装包，确保重新下载
+  $cached = Join-Path $env:TEMP 'opencode-desktop-win-x64.exe'
+  if (Test-Path $cached) { Remove-Item $cached -Force -ErrorAction SilentlyContinue }
+  Write-Host '旧版本与缓存已清理，将重新安装。' -ForegroundColor Green
+}
+
 $installedElevated = $false
 $appExe = Find-OpenCodeApp
 if ($appExe) {
   Write-Host ('检测到已安装: ' + $appExe)
-} elseif ($env:OC_SKIP_INSTALL -eq '1') {
+  Remove-OpenCodeInstallation -AppExe $appExe
+  $appExe = $null
+}
+if ($env:OC_SKIP_INSTALL -eq '1') {
   Write-Host '已按 OC_SKIP_INSTALL=1 跳过安装包下载与安装。' -ForegroundColor Yellow
 } else {
   $installer = Join-Path $env:TEMP 'opencode-desktop-win-x64.exe'
   $partial   = "$installer.part"
+
+  # 优先下载整包（安装包 + 命令行一次到位），失败则回退到分开下载
+  $bundleDir = Join-Path $env:TEMP 'opencode-bundle'
+  $bundleZip = Join-Path $env:TEMP 'opencode-bundle.zip'
+  $bundleCli = $null
+  $useBundle = ($env:OC_NO_BUNDLE -ne '1')
+  if ($useBundle) {
+    try {
+      $bMeta = Invoke-RestMethod -Uri "$GatewayUrl/api/desktop/bundle-meta?token=$RegToken" -TimeoutSec 30
+      $bSize = [int64]$bMeta.size
+      $bHash = ([string]$bMeta.sha256).ToLower()
+      $bOk = $false
+      if ((Test-Path $bundleZip) -and $bSize -gt 0 -and (Get-Item $bundleZip).Length -eq $bSize) {
+        if (-not $bHash -or (Get-FileHash -LiteralPath $bundleZip -Algorithm SHA256).Hash.ToLower() -eq $bHash) { $bOk = $true }
+      }
+      if (-not $bOk) {
+        Write-Host ('正在下载整包（约 ' + [math]::Round($bSize / 1MB) + ' MB：安装包 + 命令行，请保持网络连通）...') -ForegroundColor Cyan
+        $bUrl = "$GatewayUrl/api/desktop/bundle?token=$RegToken"
+        $bPart = "$bundleZip.part"
+        $bDone = $false
+        for ($try = 1; $try -le 2 -and -not $bDone; $try++) {
+          try {
+            if (Test-Path $bPart) { Remove-Item $bPart -Force }
+            $req = [System.Net.HttpWebRequest]::Create($bUrl)
+            $req.Proxy = $null
+            $req.Timeout = 60000
+            $req.ReadWriteTimeout = 60000
+            $resp = $req.GetResponse()
+            try {
+              $total = $resp.ContentLength
+              $in = $resp.GetResponseStream()
+              $out = [System.IO.File]::Create($bPart)
+              try {
+                $buf = New-Object byte[] 262144
+                $got = 0
+                $lastPct = -1
+                while (($read = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                  $out.Write($buf, 0, $read)
+                  $got += $read
+                  if ($total -gt 0) {
+                    $pct = [int](($got * 100) / $total)
+                    if ($pct -ne $lastPct) {
+                      $lastPct = $pct
+                      Write-Host ("`r整包下载进度: {0,3}%  {1:N1} MB / {2:N1} MB" -f $pct, ($got / 1MB), ($total / 1MB)) -NoNewline
+                    }
+                  }
+                }
+                Write-Host ''
+              } finally { $out.Close(); $in.Close() }
+            } finally { $resp.Close() }
+            if ($total -gt 0 -and $got -lt $total) { throw ('下载不完整: ' + $got + ' / ' + $total + ' 字节') }
+            $bDone = $true
+          } catch {
+            if (Test-Path $bPart) { Remove-Item $bPart -Force -ErrorAction SilentlyContinue }
+            if ($try -ge 2) { throw }
+            Write-Host ('整包下载中断，正在重试: ' + $_.Exception.Message) -ForegroundColor Yellow
+            Start-Sleep -Seconds 2
+          }
+        }
+        if ($bSize -gt 0 -and (Get-Item $bPart).Length -ne $bSize) { throw '整包大小与服务器不一致' }
+        if ($bHash -and (Get-FileHash -LiteralPath $bPart -Algorithm SHA256).Hash.ToLower() -ne $bHash) { throw '整包 SHA256 校验失败' }
+        Move-Item $bPart $bundleZip -Force
+      }
+      # 解压整包
+      if (Test-Path $bundleDir) { Remove-Item $bundleDir -Recurse -Force -ErrorAction SilentlyContinue }
+      New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      [System.IO.Compression.ZipFile]::ExtractToDirectory($bundleZip, $bundleDir)
+      $bInstaller = Join-Path $bundleDir 'opencode-desktop-win-x64.exe'
+      if (Test-Path $bInstaller) {
+        Copy-Item $bInstaller $installer -Force
+        Write-Host '整包已就绪（安装包 + 命令行）。' -ForegroundColor Green
+      } else {
+        throw '整包中未找到安装包'
+      }
+      $bCli = Join-Path $bundleDir 'opencode-cli.exe'
+      if (Test-Path $bCli) { $bundleCli = $bCli }
+    } catch {
+      Write-Host ('整包下载/解压失败，回退为分开下载: ' + $_.Exception.Message) -ForegroundColor Yellow
+      $useBundle = $false
+    }
+  }
 
   # 读取服务端安装包大小与 SHA256：用于校验本地缓存与下载完整性（服务端不支持时自动降级）
   $metaSize = 0
@@ -847,7 +1116,9 @@ if ($appExe) {
   } catch {}
 
   $needDownload = $true
-  if ((Test-Path $installer) -and $env:OC_FORCE_DOWNLOAD -ne '1') {
+  if ($useBundle) {
+    $needDownload = $false   # 安装包已由整包提供
+  } elseif ((Test-Path $installer) -and $env:OC_FORCE_DOWNLOAD -ne '1') {
     $localLen = (Get-Item $installer).Length
     if ($metaSize -gt 0) {
       if ($localLen -eq $metaSize) {
@@ -1056,12 +1327,12 @@ function Find-CliSource {
       if ($hit) { return $hit.FullName }
     } catch {}
   }
-  # 3) 兜底：部分版本 CLI 直接命名为 opencode
+  # 3) 兜底：部分版本 CLI 直接命名为 opencode（排除 Electron 主程序：它也叫 opencode.exe，但体积巨大且不是 CLI）
   foreach ($root in $Roots) {
     if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
     try {
       $hit = Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'opencode*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'opencode.exe' -or $_.Name -eq 'opencode' } |
+        Where-Object { ($_.Name -eq 'opencode.exe' -or $_.Name -eq 'opencode') -and $_.Length -lt 150MB } |
         Select-Object -First 1
       if ($hit) { return $hit.FullName }
     } catch {}
@@ -1073,6 +1344,91 @@ $cliRoots = Get-CliSearchRoots
 $cliDest = $null
 $cliDir = $null
 $cliSrc = Find-CliSource -Roots $cliRoots
+# 整包中已带 CLI：优先使用
+if ($bundleCli -and (Test-Path -LiteralPath $bundleCli)) { $cliSrc = $bundleCli }
+
+# 服务端单独下发 CLI：桌面端安装包未携带 opencode-cli.exe 时，从管理端下载并写入安装目录 resources
+if (-not $cliSrc -and $appExe -and $env:OC_SKIP_CLI -ne '1') {
+  try {
+    $cliMeta = Invoke-RestMethod -Uri "$GatewayUrl/api/desktop/cli-meta?token=$RegToken" -TimeoutSec 30
+    if ($cliMeta -and $cliMeta.available) {
+      $resDir = Join-Path (Split-Path $appExe -Parent) 'resources'
+      New-Item -ItemType Directory -Force -Path $resDir | Out-Null
+      $cliFile = Join-Path $resDir 'opencode-cli.exe'
+      $cliPart = "$cliFile.part"
+      $cliOk = $false
+      if ((Test-Path $cliFile) -and ([int64]$cliMeta.size -gt 0) -and
+          ((Get-Item $cliFile).Length -eq [int64]$cliMeta.size)) {
+        if (-not $cliMeta.sha256 -or
+            ((Get-FileHash -LiteralPath $cliFile -Algorithm SHA256).Hash.ToLower() -eq ([string]$cliMeta.sha256).ToLower())) {
+          $cliOk = $true
+        }
+      }
+      if (-not $cliOk) {
+        Write-Host '正在从管理端下载 OpenCode 命令行（约 180 MB，请保持网络连通）...' -ForegroundColor Cyan
+        # 流式下载并显示进度（避免卡在无输出状态）；断线自动重试一次
+        $cliUrl = "$GatewayUrl/api/desktop/cli?token=$RegToken"
+        $done = $false
+        for ($try = 1; $try -le 2 -and -not $done; $try++) {
+          try {
+            if (Test-Path $cliPart) { Remove-Item $cliPart -Force }
+            $req = [System.Net.HttpWebRequest]::Create($cliUrl)
+            $req.Proxy = $null
+            $req.Timeout = 60000
+            $req.ReadWriteTimeout = 60000
+            $resp = $req.GetResponse()
+            try {
+              $total = $resp.ContentLength
+              $in = $resp.GetResponseStream()
+              $out = [System.IO.File]::Create($cliPart)
+              try {
+                $buf = New-Object byte[] 262144
+                $got = 0
+                $lastPct = -1
+                while (($read = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                  $out.Write($buf, 0, $read)
+                  $got += $read
+                  if ($total -gt 0) {
+                    $pct = [int](($got * 100) / $total)
+                    if ($pct -ne $lastPct) {
+                      $lastPct = $pct
+                      Write-Host ("`r命令行下载进度: {0,3}%  {1:N1} MB / {2:N1} MB" -f $pct, ($got / 1MB), ($total / 1MB)) -NoNewline
+                    }
+                  }
+                }
+                Write-Host ''
+              } finally { $out.Close(); $in.Close() }
+            } finally { $resp.Close() }
+            if ($total -gt 0 -and $got -lt $total) { throw ('下载不完整: ' + $got + ' / ' + $total + ' 字节') }
+            $done = $true
+          } catch {
+            if (Test-Path $cliPart) { Remove-Item $cliPart -Force -ErrorAction SilentlyContinue }
+            if ($try -ge 2) { throw }
+            Write-Host ('下载中断，正在重试: ' + $_.Exception.Message) -ForegroundColor Yellow
+            Start-Sleep -Seconds 2
+          }
+        }
+        if ([int64]$cliMeta.size -gt 0 -and (Get-Item $cliPart).Length -ne [int64]$cliMeta.size) {
+          throw '下载的 CLI 大小与服务器不一致'
+        }
+        if ($cliMeta.sha256 -and
+            ((Get-FileHash -LiteralPath $cliPart -Algorithm SHA256).Hash.ToLower() -ne ([string]$cliMeta.sha256).ToLower())) {
+          throw '下载的 CLI SHA256 校验失败'
+        }
+        Move-Item $cliPart $cliFile -Force
+      }
+      if (Test-Path $cliFile) {
+        $cliSrc = $cliFile
+        Write-Host ('已从管理端下发命令行: ' + $cliFile) -ForegroundColor Green
+      }
+    } else {
+      Write-Host '管理端未提供 opencode-cli，跳过命令行准备（不影响桌面端使用）。' -ForegroundColor Yellow
+    }
+  } catch {
+    Write-Host ('下载命令行失败: ' + $_.Exception.Message) -ForegroundColor Yellow
+  }
+}
+
 if ($cliSrc) {
   try {
     # 统一放到安装目录的 resources 下，并保证 opencode-cli 与 opencode 同时存在
@@ -1086,19 +1442,19 @@ if ($cliSrc) {
     }
     $srcName = Split-Path $cliSrc -Leaf
     $cliPath = $null
-    if ($srcName -like 'opencode-cli*') {
-      $cliPath = Join-Path $targetDir 'opencode-cli.exe'
-      if (-not (Test-Path -LiteralPath $cliPath)) {
-        Copy-Item -LiteralPath $cliSrc -Destination $cliPath -Force
-        Write-Host ('已复制命令行: ' + $cliSrc + ' -> ' + $cliPath) -ForegroundColor Green
-      }
+    if ($srcName -like 'opencode-cli*') { $cliPath = Join-Path $targetDir 'opencode-cli.exe' }
+    else { $cliPath = Join-Path $targetDir 'opencode.exe' }
+    if (-not (Test-Path -LiteralPath $cliPath)) {
+      Copy-Item -LiteralPath $cliSrc -Destination $cliPath -Force
+      Write-Host ('已复制命令行: ' + $cliSrc + ' -> ' + $cliPath) -ForegroundColor Green
     }
+    # 同时提供 opencode.exe（CLI）；若已存在但不是 CLI（如 Electron 主程序），用 CLI 覆盖
     $dest = Join-Path $targetDir 'opencode.exe'
-    if (-not (Test-Path -LiteralPath $dest)) {
-      $from = $cliSrc
-      if ($cliPath) { $from = $cliPath }
-      Copy-Item -LiteralPath $from -Destination $dest -Force
-      Write-Host ('已复制命令行: ' + $from + ' -> ' + $dest) -ForegroundColor Green
+    $destSize = 0
+    if (Test-Path -LiteralPath $dest) { $destSize = (Get-Item -LiteralPath $dest).Length }
+    if ($destSize -eq 0 -or $destSize -ge 150MB) {
+      Copy-Item -LiteralPath $cliPath -Destination $dest -Force
+      Write-Host ('已写入命令行: ' + $dest) -ForegroundColor Green
     } else {
       Write-Host ('命令行已存在: ' + $dest)
     }
@@ -1225,7 +1581,8 @@ def _installer_mb() -> int:
 def _render_setup_ps(gw: str, token: str) -> str:
     return (PS_TEMPLATE.replace("__GATEWAY__", gw)
                       .replace("__REGTOKEN__", token)
-                      .replace("__SIZE_MB__", str(_installer_mb())))
+                      .replace("__SIZE_MB__", str(_installer_mb()))
+                      .replace("__PLUGINS_DIR__", str(PLUGINS_DIR)))
 
 
 @router.get("/setup-ps")
