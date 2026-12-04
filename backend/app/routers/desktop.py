@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import logging
@@ -99,6 +100,42 @@ def download_exe(request: Request, user: User = Depends(get_current_user),
           ip=get_client_ip(request))
     return FileResponse(EXE_PATH, filename="opencode-desktop-win-x64.exe",
                         media_type="application/octet-stream")
+
+
+_INSTALLER_HASH_CACHE: dict = {}
+
+
+def _installer_meta() -> dict:
+    """安装包元信息（大小 + SHA256），供一键安装脚本校验本地缓存与下载完整性。"""
+    if not EXE_PATH.is_file():
+        raise HTTPException(status_code=404,
+                            detail="安装包未就绪：请将 opencode-desktop-win-x64.exe 放入服务端 data 目录")
+    st = EXE_PATH.stat()
+    key = (str(EXE_PATH), st.st_size, int(st.st_mtime))
+    digest = _INSTALLER_HASH_CACHE.get(key)
+    if not digest:
+        h = hashlib.sha256()
+        with EXE_PATH.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        _INSTALLER_HASH_CACHE.clear()  # 只保留当前安装包的哈希
+        _INSTALLER_HASH_CACHE[key] = digest
+    return {"filename": "opencode-desktop-win-x64.exe", "size": st.st_size, "sha256": digest}
+
+
+@router.get("/package-meta")
+def package_meta(token: str, request: Request, db: Session = Depends(get_db)):
+    """安装包大小与 SHA256（注册码鉴权）：脚本据此判断是否复用本地安装包、下载是否完整。"""
+    ip = get_client_ip(request)
+    payload = decode_token(token)
+    if not payload or payload.get("purpose") != "device_register":
+        log.warning("安装包元信息被拒绝: 注册码无效 ip=%s", ip)
+        raise HTTPException(status_code=401, detail="注册码无效或已过期，请重新下载安装脚本")
+    user = db.get(User, int(payload["sub"]))
+    if not user or user.status != "active":
+        raise HTTPException(status_code=403, detail="账号不可用")
+    return _installer_meta()
 
 
 @router.get("/package")
@@ -656,7 +693,70 @@ if ($env:OC_SKIP_SYNC_TASK -eq '1') {
 }
 
 # 3. 下载并静默安装 OpenCode 桌面端（安装完成即已纳管）
+function Get-OpenCodeInstallDirs {
+  # 候选安装目录：常见路径 + 注册表（含 DisplayIcon/UninstallString）+ 开始菜单快捷方式
+  $dirs = @()
+  if ($env:LOCALAPPDATA) {
+    $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop')
+    $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\OpenCode')
+    $dirs += (Join-Path $env:LOCALAPPDATA 'ai.opencode.desktop')
+  }
+  if ($env:ProgramFiles) {
+    $dirs += (Join-Path $env:ProgramFiles 'OpenCode')
+    $dirs += (Join-Path $env:ProgramFiles 'ai.opencode.desktop')
+  }
+  if (${env:ProgramFiles(x86)}) {
+    $dirs += (Join-Path ${env:ProgramFiles(x86)} 'OpenCode')
+    $dirs += (Join-Path ${env:ProgramFiles(x86)} 'ai.opencode.desktop')
+  }
+  $keys = @(
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  )
+  foreach ($key in $keys) {
+    try {
+      $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -match 'OpenCode' }
+      foreach ($app in $apps) {
+        if ($app.InstallLocation) { $dirs += ([string]$app.InstallLocation).Trim('"') }
+        if ($app.DisplayIcon) {
+          $icon = (([string]$app.DisplayIcon) -replace '"', '')
+          $icon = ($icon -split ',')[0]
+          if ($icon) { $dirs += (Split-Path $icon -Parent) }
+        }
+        if ($app.UninstallString) {
+          $u = (([string]$app.UninstallString) -replace '"', '')
+          $exe = ($u -split '\s+')[0]
+          if ($exe) { $dirs += (Split-Path $exe -Parent) }
+        }
+      }
+    } catch {}
+  }
+  foreach ($root in @((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
+                      (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))) {
+    if (-not $root -or -not (Test-Path $root)) { continue }
+    try {
+      $sh = New-Object -ComObject WScript.Shell
+      foreach ($lnk in @(Get-ChildItem -LiteralPath $root -Recurse -Filter '*OpenCode*.lnk' -ErrorAction SilentlyContinue)) {
+        $target = $sh.CreateShortcut($lnk.FullName).TargetPath
+        if ($target) { $dirs += (Split-Path $target -Parent) }
+      }
+    } catch {}
+  }
+  return @($dirs | Where-Object { $_ } | Select-Object -Unique)
+}
+
 function Find-OpenCodeApp {
+  foreach ($dir in (Get-OpenCodeInstallDirs)) {
+    foreach ($name in @('OpenCode.exe', 'ai.opencode.desktop.exe')) {
+      try {
+        $candidate = Join-Path $dir $name
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+      } catch {}
+    }
+  }
+  # 兜底：在常见根目录下扫描两层子目录，兼容 PowerShell 5.1（不支持 -Depth）
   $roots = @()
   if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Programs') }
   if ($env:ProgramFiles) { $roots += $env:ProgramFiles }
@@ -666,7 +766,6 @@ function Find-OpenCodeApp {
       if (-not (Test-Path $root)) { continue }
       $direct = Join-Path $root 'OpenCode.exe'
       if (Test-Path $direct) { return $direct }
-      # 手工限制两层子目录，兼容 PowerShell 5.1（不支持 -Depth）
       foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
         $c1 = Join-Path $dir.FullName 'OpenCode.exe'
         if (Test-Path $c1) { return $c1 }
@@ -677,24 +776,36 @@ function Find-OpenCodeApp {
       }
     } catch {}
   }
-  $keys = @(
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-  )
-  foreach ($key in $keys) {
-    try {
-      $apps = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
-              Where-Object { $_.DisplayName -match 'OpenCode' -and $_.InstallLocation }
-      foreach ($app in $apps) {
-        $candidate = Join-Path $app.InstallLocation 'OpenCode.exe'
-        if (Test-Path $candidate) { return $candidate }
-      }
-    } catch {}
-  }
   return $null
 }
 
+function Stop-OpenCodeProcesses {
+  # 安装程序遇到正在运行的 OpenCode 会直接中止（退出码 2），安装前先结束进程
+  foreach ($n in @('OpenCode', 'opencode', 'opencode-cli', 'ai.opencode.desktop')) {
+    try {
+      Get-Process -Name $n -ErrorAction SilentlyContinue |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+    } catch {}
+  }
+}
+
+function Show-InstallDiagnostics {
+  Write-Host '排查信息：' -ForegroundColor Yellow
+  foreach ($d in (Get-OpenCodeInstallDirs)) {
+    Write-Host ('  候选目录: ' + $d + '（存在=' + (Test-Path $d) + '）')
+  }
+  try {
+    Get-Process -Name 'OpenCode', 'opencode' -ErrorAction SilentlyContinue |
+      ForEach-Object { Write-Host ('  仍在运行: ' + $_.Name + ' PID=' + $_.Id) }
+  } catch {}
+  try {
+    $drive = (Get-Item $env:TEMP).PSDrive
+    Write-Host ('  磁盘可用空间: ' + [math]::Round($drive.Free / 1GB, 1) + ' GB')
+  } catch {}
+  Write-Host '  常见原因：安装包损坏、OpenCode 正在运行、需要管理员权限、磁盘空间不足。'
+}
+
+$installedElevated = $false
 $appExe = Find-OpenCodeApp
 if ($appExe) {
   Write-Host ('检测到已安装: ' + $appExe)
@@ -703,10 +814,42 @@ if ($appExe) {
 } else {
   $installer = Join-Path $env:TEMP 'opencode-desktop-win-x64.exe'
   $partial   = "$installer.part"
+
+  # 读取服务端安装包大小与 SHA256：用于校验本地缓存与下载完整性（服务端不支持时自动降级）
+  $metaSize = 0
+  $metaHash = ''
+  try {
+    $meta = Invoke-RestMethod -Uri "$GatewayUrl/api/desktop/package-meta?token=$RegToken" -TimeoutSec 30
+    if ($meta) {
+      $metaSize = [int64]$meta.size
+      $metaHash = ([string]$meta.sha256).ToLower()
+    }
+  } catch {}
+
   $needDownload = $true
-  if ((Test-Path $installer) -and ((Get-Item $installer).Length -gt 100MB)) {
-    $needDownload = $false
-    Write-Host '复用本机已下载的安装包（如需重新下载，删除该文件后重跑）。'
+  if ((Test-Path $installer) -and $env:OC_FORCE_DOWNLOAD -ne '1') {
+    $localLen = (Get-Item $installer).Length
+    if ($metaSize -gt 0) {
+      if ($localLen -eq $metaSize) {
+        if ($metaHash) {
+          $localHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
+          if ($localHash -eq $metaHash) {
+            $needDownload = $false
+            Write-Host '复用本机已下载的安装包（大小与 SHA256 校验通过）。'
+          } else {
+            Write-Host '本机安装包 SHA256 与服务器不一致，将重新下载。' -ForegroundColor Yellow
+          }
+        } else {
+          $needDownload = $false
+          Write-Host '复用本机已下载的安装包（大小与服务器一致）。'
+        }
+      } else {
+        Write-Host ('本机安装包大小与服务器不一致（本地 ' + $localLen + ' / 服务器 ' + $metaSize + '），将重新下载。') -ForegroundColor Yellow
+      }
+    } elseif ($localLen -gt 100MB) {
+      $needDownload = $false
+      Write-Host '复用本机已下载的安装包（如需重新下载，删除该文件后重跑）。'
+    }
   }
   if ($needDownload) {
     $url = "$GatewayUrl/api/desktop/package?token=$RegToken"
@@ -753,8 +896,24 @@ if ($appExe) {
       } finally {
         $resp.Close()
       }
+      if ($total -gt 0 -and $got -lt $total) {
+        throw ('下载不完整: ' + $got + ' / ' + $total + ' 字节')
+      }
       Move-Item $partial $installer -Force
       Write-Host ('安装包下载完成（' + [math]::Round((Get-Item $installer).Length / 1MB, 1) + ' MB）。') -ForegroundColor Green
+      $gotLen = (Get-Item $installer).Length
+      if ($metaSize -gt 0 -and $gotLen -ne $metaSize) {
+        Remove-Item $installer -Force -ErrorAction SilentlyContinue
+        throw ('安装包大小与服务器不一致（本地 ' + $gotLen + ' / 服务器 ' + $metaSize + '），已删除')
+      }
+      if ($metaHash) {
+        $gotHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
+        if ($gotHash -ne $metaHash) {
+          Remove-Item $installer -Force -ErrorAction SilentlyContinue
+          throw '安装包 SHA256 校验失败，已删除'
+        }
+        Write-Host '安装包完整性校验通过（SHA256）。' -ForegroundColor Green
+      }
     } catch {
       if (Test-Path $partial) { Remove-Item $partial -Force -ErrorAction SilentlyContinue }
       Write-Host ('安装包下载失败: ' + $_.Exception.Message) -ForegroundColor Red
@@ -763,20 +922,62 @@ if ($appExe) {
       exit 1
     }
   }
-  Write-Host '正在静默安装（可能需要 1-3 分钟）...' -ForegroundColor Cyan
+  Stop-OpenCodeProcesses
+  Start-Sleep -Seconds 1
+  # 默认以管理员权限运行安装程序：per-machine 安装、写入 Program Files 都需要提权
+  $isAdmin = $false
   try {
-    $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
-    Write-Host ('安装进程退出码: ' + $proc.ExitCode)
-  } catch {
-    Write-Host ('静默安装失败: ' + $_.Exception.Message) -ForegroundColor Red
-    Write-Host ('请手动运行安装包完成安装: ' + $installer)
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+      [Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {}
+  if ($isAdmin) {
+    Write-Host '正在静默安装（当前已是管理员权限，可能需要 1-3 分钟）...' -ForegroundColor Cyan
+  } else {
+    Write-Host '正在静默安装（默认请求管理员权限，如弹出 UAC 请选择“是”，可能需要 1-3 分钟）...' -ForegroundColor Cyan
+  }
+  $installOk = $false
+  $exitCode = -1
+  for ($attempt = 1; $attempt -le 2; $attempt++) {
+    $useElevate = $true
+    if ($attempt -eq 2) {
+      Write-Host '提权安装未成功，改为普通权限重试...' -ForegroundColor Yellow
+      $useElevate = $false
+    }
+    try {
+      if ($useElevate -and -not $isAdmin) {
+        $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Verb RunAs -Wait -PassThru
+      } else {
+        $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+      }
+      $exitCode = $proc.ExitCode
+    } catch {
+      Write-Host ('静默安装失败: ' + $_.Exception.Message) -ForegroundColor Red
+      $exitCode = -1
+    }
+    Write-Host ('安装进程退出码: ' + $exitCode)
+    if ($exitCode -eq 0) {
+      $installOk = $true
+      if ($useElevate) { $installedElevated = $true }
+      break
+    }
+    Stop-OpenCodeProcesses
+    Start-Sleep -Seconds 3
   }
   Start-Sleep -Seconds 2
   $appExe = Find-OpenCodeApp
   if ($appExe) {
-    Write-Host ('安装完成: ' + $appExe) -ForegroundColor Green
+    if ($installOk) {
+      Write-Host ('安装完成: ' + $appExe) -ForegroundColor Green
+    } else {
+      Write-Host ('安装程序返回非零退出码，但已定位到 OpenCode: ' + $appExe) -ForegroundColor Yellow
+    }
+  } elseif ($installOk) {
+    Write-Host '安装程序返回成功，但未定位到 OpenCode.exe，请从开始菜单启动。' -ForegroundColor Yellow
+    Show-InstallDiagnostics
   } else {
-    Write-Host '安装已完成，但未自动定位到 OpenCode.exe，请从开始菜单启动。' -ForegroundColor Yellow
+    Write-Host '安装未成功：安装程序返回非零退出码，且未找到 OpenCode.exe。' -ForegroundColor Red
+    Write-Host ('请手动运行安装包完成安装: ' + $installer)
+    Show-InstallDiagnostics
   }
 }
 
@@ -795,7 +996,7 @@ function Get-DownloadsDir {
   return $null
 }
 
-function Get-CliResourceDirs {
+function Get-CliSearchRoots {
   $dirs = @()
   if ($env:USERPROFILE) {
     $dirs += (Join-Path $env:USERPROFILE 'Downloads\ai.opencode.desktop\resources')
@@ -803,43 +1004,80 @@ function Get-CliResourceDirs {
   $downloads = Get-DownloadsDir
   if ($downloads) { $dirs += (Join-Path $downloads 'ai.opencode.desktop\resources') }
   if ($appExe) { $dirs += (Join-Path (Split-Path $appExe -Parent) 'resources') }
-  if ($PSScriptRoot) { $dirs += (Join-Path $PSScriptRoot 'ai.opencode.desktop\resources') }
-  if ($env:LOCALAPPDATA) {
-    $dirs += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\resources')
-    $dirs += (Join-Path $env:LOCALAPPDATA 'ai.opencode.desktop\resources')
+  foreach ($d in (Get-OpenCodeInstallDirs)) {
+    $dirs += (Join-Path $d 'resources')
+    $dirs += $d
   }
+  if ($PSScriptRoot) { $dirs += (Join-Path $PSScriptRoot 'ai.opencode.desktop\resources') }
+  if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'ai.opencode.desktop\resources') }
   if ($env:APPDATA) { $dirs += (Join-Path $env:APPDATA 'ai.opencode.desktop\resources') }
-  return $dirs
+  return @($dirs | Where-Object { $_ } | Select-Object -Unique)
 }
 
+function Find-CliSource {
+  param([string[]]$Roots)
+  foreach ($root in $Roots) {
+    if (-not $root) { continue }
+    foreach ($rel in @('opencode-cli.exe', 'opencode-cli', 'resources\opencode-cli.exe', 'resources\opencode-cli')) {
+      try {
+        $cand = Join-Path $root $rel
+        if (Test-Path -LiteralPath $cand) { return $cand }
+      } catch {}
+    }
+  }
+  # 兜底：在候选根目录下再找两层子目录（兼容 PowerShell 5.1，不支持 -Depth）
+  foreach ($root in $Roots) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+    $level1 = @()
+    try { $level1 = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) } catch {}
+    foreach ($d1 in $level1) {
+      foreach ($n in @('opencode-cli.exe', 'opencode-cli')) {
+        try { $c = Join-Path $d1 $n; if (Test-Path -LiteralPath $c) { return $c } } catch {}
+      }
+      $level2 = @()
+      try { $level2 = @(Get-ChildItem -LiteralPath $d1 -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) } catch {}
+      foreach ($d2 in $level2) {
+        foreach ($n in @('opencode-cli.exe', 'opencode-cli')) {
+          try { $c = Join-Path $d2 $n; if (Test-Path -LiteralPath $c) { return $c } } catch {}
+        }
+      }
+    }
+  }
+  return $null
+}
+
+$cliRoots = Get-CliSearchRoots
 $cliDest = $null
 $cliDir = $null
-foreach ($dir in (Get-CliResourceDirs)) {
+$cliSrc = Find-CliSource -Roots $cliRoots
+if ($cliSrc) {
   try {
-    if (-not $dir -or -not (Test-Path $dir)) { continue }
-    $src = Join-Path $dir 'opencode-cli.exe'
-    if (-not (Test-Path $src)) {
-      $alt = Join-Path $dir 'opencode-cli'
-      if (Test-Path $alt) { $src = $alt }
-    }
-    if (-not (Test-Path $src)) { continue }
-    $dest = Join-Path $dir 'opencode.exe'
-    if (-not (Test-Path $dest)) {
-      Copy-Item $src $dest -Force
-      Write-Host ('已复制命令行: ' + $src + ' -> ' + $dest) -ForegroundColor Green
+    $cliDir = Split-Path $cliSrc -Parent
+    $dest = Join-Path $cliDir 'opencode.exe'
+    if (-not (Test-Path -LiteralPath $dest)) {
+      Copy-Item -LiteralPath $cliSrc -Destination $dest -Force
+      Write-Host ('已复制命令行: ' + $cliSrc + ' -> ' + $dest) -ForegroundColor Green
     } else {
       Write-Host ('命令行已存在: ' + $dest)
     }
     $cliDest = $dest
-    $cliDir = $dir
-    break
   } catch {
     Write-Host ('准备命令行失败: ' + $_.Exception.Message) -ForegroundColor Yellow
+  }
+} else {
+  # 已存在 opencode.exe 时同样视为命令行可用（只需保证 PATH）
+  foreach ($root in $cliRoots) {
+    try {
+      $existing = Join-Path $root 'opencode.exe'
+      if (Test-Path -LiteralPath $existing) { $cliDest = $existing; $cliDir = $root; break }
+    } catch {}
   }
 }
 
 if (-not $cliDest) {
   Write-Host '未找到 opencode-cli，已跳过命令行准备（不影响桌面端使用）。' -ForegroundColor Yellow
+  Write-Host '已搜索以下目录（若桌面端装在其他位置，请确认其中包含 opencode-cli.exe）：' -ForegroundColor Yellow
+  foreach ($d in $cliRoots) { Write-Host ('  ' + $d) }
 } elseif ($env:OC_SKIP_PATH_SETUP -eq '1') {
   Write-Host '测试模式：已跳过 PATH 环境变量写入'
 } else {
@@ -880,8 +1118,38 @@ if ($resp.models -and $resp.models.Count -gt 0) {
   Write-Host '注意：管理员尚未配置模型，请联系管理员在系统设置中添加。' -ForegroundColor Yellow
 }
 
+# 4.1 网关连通性自检：区分“脚本问题”与“桌面端（Electron）网络问题”
+try {
+  $gwUri = [Uri]$GatewayUrl
+  if ($gwUri.Scheme -eq 'https') {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    $tcp.ReceiveTimeout = 8000
+    $tcp.SendTimeout = 8000
+    $tcp.Connect($gwUri.Host, $gwUri.Port)
+    $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false)
+    $ssl.AuthenticateAsClient($gwUri.Host)
+    Write-Host ('网关 TLS 握手成功: ' + $gwUri.Host) -ForegroundColor Green
+    $ssl.Close()
+    $tcp.Close()
+  }
+} catch {
+  Write-Host ('网关 TLS 握手失败: ' + $_.Exception.Message) -ForegroundColor Yellow
+  Write-Host '桌面端使用自身网络栈，若本机有 TUN 模式代理/VPN 或网关证书异常，会出现 handshake failed。' -ForegroundColor Yellow
+}
+if ($ip -and ($ip -like '198.18.*' -or $ip -like '198.19.*')) {
+  Write-Host ('检测到本机 IP ' + $ip + ' 属于 198.18.0.0/15（常见于 Clash/Surge 等 TUN 模式代理），请确认代理未拦截 HTTPS。') -ForegroundColor Yellow
+}
+
 # 5. 启动桌面端
-if ($appExe -and (Test-Path $appExe)) {
+$alreadyRunning = $null
+try { $alreadyRunning = Get-Process -Name 'OpenCode' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+if ($alreadyRunning) {
+  Write-Host '桌面端已由安装程序自动启动，无需重复启动。'
+  if ($installedElevated) {
+    Write-Host '（本次安装以管理员权限执行，自动启动的桌面端也带管理员权限；如需普通权限，请退出后重新打开。）' -ForegroundColor DarkGray
+  }
+  Write-Host '（控制台若出现 SSL / electron 字样日志，属于桌面端自身的网络日志，与纳管无关。）' -ForegroundColor DarkGray
+} elseif ($appExe -and (Test-Path $appExe)) {
   Write-Host '正在启动 OpenCode 桌面端...'
   Start-Process -FilePath $appExe
 } else {
@@ -1130,12 +1398,38 @@ Get-Process -Name 'OpenCode', 'opencode', 'opencode-cli' -ErrorAction SilentlyCo
   Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 
-Write-Host '正在执行卸载（静默模式）...'
+$isAdmin = $false
 try {
-  $proc = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WorkingDirectory $appDir -Wait -PassThru
-  Write-Host ('卸载进程退出码: ' + $proc.ExitCode)
-} catch {
-  Write-Host ('执行卸载失败: ' + $_.Exception.Message) -ForegroundColor Red
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch {}
+Write-Host '正在执行卸载（静默模式）...'
+$uninstallOk = $false
+$uninstallExit = -1
+for ($u = 1; $u -le 2; $u++) {
+  $useElevate = $true
+  if ($u -eq 2) {
+    Write-Host '提权卸载未成功，改为普通权限重试...' -ForegroundColor Yellow
+    $useElevate = $false
+  }
+  try {
+    if ($useElevate -and -not $isAdmin) {
+      $proc = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WorkingDirectory $appDir -Verb RunAs -Wait -PassThru
+    } else {
+      $proc = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WorkingDirectory $appDir -Wait -PassThru
+    }
+    $uninstallExit = $proc.ExitCode
+  } catch {
+    Write-Host ('执行卸载失败: ' + $_.Exception.Message) -ForegroundColor Red
+    $uninstallExit = -1
+  }
+  Write-Host ('卸载进程退出码: ' + $uninstallExit)
+  if ($uninstallExit -eq 0) { $uninstallOk = $true; break }
+  Start-Sleep -Seconds 2
+}
+if (-not $uninstallOk -and $uninstallExit -ne 0) {
+  Write-Host '卸载程序返回非零退出码，请手动卸载。' -ForegroundColor Yellow
+  Write-Host ('路径：Windows「设置 → 应用 → 已安装的应用」→ 找到 OpenCode → 卸载。')
 }
 
 Start-Sleep -Seconds 2
