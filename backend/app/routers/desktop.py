@@ -529,7 +529,7 @@ foreach ($m in @($resp.mcps)) {
   Write-Host ('MCP 已下发: ' + $m.name)
 }
 
-# 2.4 写入权限策略：bash / edit / 管理端 MCP 均需用户确认
+# 2.4 写入权限策略：bash / edit / 管理端 MCP / 工作目录外的路径 均需用户确认
 $perm = $null
 if ($cfg.PSObject.Properties['permission']) { $perm = $cfg.permission }
 if (-not $perm -or -not ($perm -is [System.Management.Automation.PSCustomObject])) {
@@ -538,6 +538,8 @@ if (-not $perm -or -not ($perm -is [System.Management.Automation.PSCustomObject]
 }
 $perm | Add-Member -MemberType NoteProperty -Name 'bash' -Value 'ask' -Force
 $perm | Add-Member -MemberType NoteProperty -Name 'edit' -Value 'ask' -Force
+# 访问工作目录之外的文件夹（read/edit/glob/grep 及带外部路径的 bash）需用户确认
+$perm | Add-Member -MemberType NoteProperty -Name 'external_directory' -Value 'ask' -Force
 foreach ($m in @($resp.mcps)) {
   if (-not $m -or -not $m.name) { continue }
   $perm | Add-Member -MemberType NoteProperty -Name ([string]$m.name + '_*') -Value 'ask' -Force
@@ -694,7 +696,7 @@ function Sync-Once {
     $cfg.mcp | Add-Member -MemberType NoteProperty -Name ([string]$m.name) -Value $m.config -Force
   }
 
-  # 权限策略：bash / edit / 管理端 MCP 均需用户确认
+  # 权限策略：bash / edit / 管理端 MCP / 工作目录外的路径 均需用户确认
   $perm = $null
   if ($cfg.PSObject.Properties['permission']) { $perm = $cfg.permission }
   if (-not $perm -or -not ($perm -is [System.Management.Automation.PSCustomObject])) {
@@ -703,6 +705,8 @@ function Sync-Once {
   }
   $perm | Add-Member -MemberType NoteProperty -Name 'bash' -Value 'ask' -Force
   $perm | Add-Member -MemberType NoteProperty -Name 'edit' -Value 'ask' -Force
+  # 访问工作目录之外的文件夹需用户确认
+  $perm | Add-Member -MemberType NoteProperty -Name 'external_directory' -Value 'ask' -Force
   foreach ($m in @($remote.mcps)) {
     if (-not $m -or -not $m.name) { continue }
     $perm | Add-Member -MemberType NoteProperty -Name ([string]$m.name + '_*') -Value 'ask' -Force
