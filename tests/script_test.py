@@ -84,6 +84,7 @@ assert "servers" not in mcp, f"MCP 仍是 mcp.servers 结构: {mcp}"
 perm = cfg.get("permission", {})
 assert perm.get("bash") == "ask", f"bash 权限错误: {perm}"
 assert perm.get("edit") == "ask", f"edit 权限错误: {perm}"
+assert perm.get("external_directory") == "ask", f"工作目录外访问权限错误: {perm}"
 assert perm.get("e2e-mcp_*") == "ask", f"MCP 权限错误: {perm}"
 print("=== opencode.json 校验通过（1.x MCP 结构 + permission） ===")
 print(json.dumps(cfg, ensure_ascii=False, indent=2)[:600])
@@ -116,6 +117,7 @@ assert cfg2["provider"]["other"]["options"]["apiKey"] == "keep-me", "原 provide
 assert cfg2["provider"]["iwk"]["options"]["apiKey"].startswith("dev-"), "iwk 未写入！"
 assert cfg2["mcp"].get("e2e-mcp") and "servers" not in cfg2["mcp"], "重跑后 MCP 结构错误"
 assert cfg2["permission"].get("bash") == "ask", "重跑后权限丢失"
+assert cfg2["permission"].get("external_directory") == "ask", "重跑后工作目录外访问权限丢失"
 print("=== 合并已有配置校验通过（theme/other provider 保留，iwk 更新） ===")
 
 # 私改检测：修改 opencode.json 后运行同步脚本，应在管理端生成审计日志
