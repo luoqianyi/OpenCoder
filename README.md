@@ -111,6 +111,74 @@ npm run dev          # 开发模式，Vite 代理到后端
 # 或 npm run build   # 产物在 dist/，由后端直接托管
 ```
 
+### 方式三：纯 Docker 运行（无 docker compose）
+
+适用于内网服务器未安装 docker compose 的场景。
+
+**前提**：已导入 `opencode-admin-1.0.0.tar` 和 `postgres:15-alpine` 镜像，并设置好以下变量值：
+
+| 变量 | 说明 |
+|---|---|
+| `DB_PASSWORD` | 数据库密码 |
+| `ADMIN_PASSWORD` | 管理员密码 |
+| `APP_PORT` | 对外端口，默认 8000 |
+
+#### 1. 创建专用网络
+
+```bash
+docker network create opencode-net
+```
+
+#### 2. 启动数据库容器
+
+```bash
+docker run -d \
+  --name opencode-db \
+  --network opencode-net \
+  --security-opt seccomp=unconfined \
+  -e POSTGRES_DB=opencode \
+  -e POSTGRES_USER=opencode \
+  -e POSTGRES_PASSWORD="${DB_PASSWORD}" \
+  -e TZ=Asia/Shanghai \
+  -v pgdata:/var/lib/postgresql/data/pgdata \
+  postgres:15-alpine \
+  postgres -c timezone=Asia/Shanghai
+```
+
+等待数据库就绪：
+
+```bash
+docker logs -f opencode-db
+# 看到 "ready to accept connections" 后按 Ctrl+C 退出
+```
+
+#### 3. 启动应用容器
+
+```bash
+docker run -d \
+  --name opencode-admin \
+  --network opencode-net \
+  -p "${APP_PORT:-8000}":8000 \
+  --security-opt seccomp=unconfined \
+  -e ADMIN_USERNAME=admin \
+  -e ADMIN_PASSWORD="${ADMIN_PASSWORD}" \
+  -e DATABASE_URL="postgresql+psycopg://opencode:${DB_PASSWORD}@opencode-db:5432/opencode" \
+  -e TZ=Asia/Shanghai \
+  -v ./data:/app/data \
+  opencode-admin:1.0.0 \
+  python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+#### 4. 验证
+
+```bash
+docker ps                    # 检查两个容器 Running
+docker logs opencode-admin   # 看到 "Application startup complete"
+curl http://localhost:${APP_PORT:-8000}/api/health
+```
+
+访问 `http://<服务器IP>:${APP_PORT:-8000}` 即可登录管理端。
+
 ## 配置说明
 
 所有配置通过环境变量注入，`.env.example` 已列出全部选项：
@@ -182,13 +250,13 @@ docker compose up -d
 
 ## 日常运维
 
-| 操作 | 命令 |
-|---|---|
-| 启动 / 停止 / 重启 | `docker compose up -d` / `down` / `restart` |
-| 查看日志 | `docker compose logs -f --tail=200` |
-| 数据备份 | `docker compose exec db pg_dump -U opencode opencode > backup.sql` |
-| 重置管理员密码 | `docker exec -it opencode-admin python -m app.reset_admin <新密码>` |
-| 版本升级 | 重新 build → `docker compose up -d`（`pgdata` 卷与 `data/` 均保留） |
+| 操作 | Docker Compose | 纯 Docker 模式 |
+|---|---|---|
+| 启动 / 停止 / 重启 | `docker compose up -d` / `down` / `restart` | `docker start/stop/restart opencode-admin opencode-db` |
+| 查看日志 | `docker compose logs -f --tail=200` | `docker logs -f opencode-admin` |
+| 数据备份 | `docker compose exec db pg_dump ...` | `docker exec -it opencode-db pg_dump -U opencode opencode > backup.sql` |
+| 重置管理员密码 | `docker exec -it opencode-admin python ...` | 同上（容器名不变，命令通用） |
+| 版本升级 | 重新 build → `docker compose up -d` | 重新 build → 停止旧容器 → 删除旧容器 → 重新启动 |
 
 ## 常见问题
 

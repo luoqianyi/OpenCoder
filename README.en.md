@@ -112,6 +112,74 @@ npm run dev          # dev mode, Vite proxies to the backend
 # or npm run build   # output in dist/, served by the backend
 ```
 
+### Option 3: Pure Docker (no compose)
+
+For servers without docker compose installed.
+
+**Prerequisites**: Images imported (`opencode-admin-1.0.0.tar` + `postgres:15-alpine`) and variables set below:
+
+| Variable | Description |
+|---|---|
+| `DB_PASSWORD` | Database password |
+| `ADMIN_PASSWORD` | Admin password |
+| `APP_PORT` | Host port, default 8000 |
+
+#### 1. Create the network
+
+```bash
+docker network create opencode-net
+```
+
+#### 2. Start the database
+
+```bash
+docker run -d \
+  --name opencode-db \
+  --network opencode-net \
+  --security-opt seccomp=unconfined \
+  -e POSTGRES_DB=opencode \
+  -e POSTGRES_USER=opencode \
+  -e POSTGRES_PASSWORD="${DB_PASSWORD}" \
+  -e TZ=Asia/Shanghai \
+  -v pgdata:/var/lib/postgresql/data/pgdata \
+  postgres:15-alpine \
+  postgres -c timezone=Asia/Shanghai
+```
+
+Wait until ready:
+
+```bash
+docker logs -f opencode-db
+# Ctrl+C when you see "ready to accept connections"
+```
+
+#### 3. Start the application
+
+```bash
+docker run -d \
+  --name opencode-admin \
+  --network opencode-net \
+  -p "${APP_PORT:-8000}":8000 \
+  --security-opt seccomp=unconfined \
+  -e ADMIN_USERNAME=admin \
+  -e ADMIN_PASSWORD="${ADMIN_PASSWORD}" \
+  -e DATABASE_URL="postgresql+psycopg://opencode:${DB_PASSWORD}@opencode-db:5432/opencode" \
+  -e TZ=Asia/Shanghai \
+  -v ./data:/app/data \
+  opencode-admin:1.0.0 \
+  python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+#### 4. Verify
+
+```bash
+docker ps                    # both containers Running
+docker logs opencode-admin   # "Application startup complete"
+curl http://localhost:${APP_PORT:-8000}/api/health
+```
+
+Open `http://<server-ip>:${APP_PORT:-8000}` in your browser.
+
 ## Configuration
 
 All configuration is injected through environment variables; `.env.example` lists every option:
@@ -183,13 +251,13 @@ Migration aborts if the target database is not empty; add `--overwrite` to trunc
 
 ## Operations
 
-| Task | Command |
-|---|---|
-| Start / stop / restart | `docker compose up -d` / `down` / `restart` |
-| View logs | `docker compose logs -f --tail=200` |
-| Backup data | `docker compose exec db pg_dump -U opencode opencode > backup.sql` |
-| Reset admin password | `docker exec -it opencode-admin python -m app.reset_admin <new-password>` |
-| Upgrade | rebuild → `docker compose up -d` (the `pgdata` volume and `data/` are preserved) |
+| Task | Docker Compose | Pure Docker |
+|---|---|---|
+| Start / stop / restart | `docker compose up -d` / `down` / `restart` | `docker start/stop/restart opencode-admin opencode-db` |
+| View logs | `docker compose logs -f --tail=200` | `docker logs -f opencode-admin` |
+| Backup data | `docker compose exec db pg_dump ...` | `docker exec -it opencode-db pg_dump -U opencode opencode > backup.sql` |
+| Reset admin password | `docker exec -it opencode-admin python ...` | Same (container name is identical, command works in both) |
+| Upgrade | rebuild → `docker compose up -d` | rebuild → stop old container → remove old container → restart |
 
 ## FAQ
 
