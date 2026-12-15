@@ -327,7 +327,9 @@ def client_config(request: Request, db: Session = Depends(get_db)):
     settings = get_settings(db)
     gw = _gateway_url(request, db)
     models = available_models(settings)
-    config = {"provider": {"iwk": {"models": {m["id"]: {"name": m["name"]} for m in models}}}}
+    # 下发完整模型对象（能力字段原样写入客户端 opencode.json），键即模型 ID
+    config = {"provider": {"iwk": {"models": {
+        m["id"]: {k: v for k, v in m.items() if k != "id"} for m in models}}}}
     if models:
         config["model"] = f"iwk/{models[0]['id']}"
     payload = {

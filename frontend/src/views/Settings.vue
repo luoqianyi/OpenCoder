@@ -43,8 +43,10 @@
                     </div>
                   </div>
                   <div v-for="(m, j) in u.models" :key="j" class="model-row">
-                    <el-input v-model="m.id" placeholder="模型ID，如 deepseek-v3" style="width: 45%" />
-                    <el-input v-model="m.name" placeholder="显示名（可选）" style="width: 35%" />
+                    <el-input v-model="m.id" placeholder="模型ID，如 deepseek-v3" style="width: 38%" />
+                    <el-input v-model="m.name" placeholder="显示名（可选）" style="width: 28%" />
+                    <el-tag v-if="capSummary(m)" size="small" effect="plain">{{ capSummary(m) }}</el-tag>
+                    <el-button size="small" @click="openCap(u, j)">能力配置</el-button>
                     <el-button type="danger" :icon="Minus" circle size="small"
                                @click="u.models.splice(j, 1)" />
                   </div>
@@ -87,10 +89,16 @@
             <div>
               <div class="summary-id">{{ m.id }}</div>
               <div class="hint">{{ m.name }}</div>
+              <div class="hint" v-if="capSummary(m)">{{ capSummary(m) }}</div>
             </div>
-            <el-tag :type="m.enabled ? 'success' : 'info'" effect="plain" size="small">
-              {{ m.enabled }} / {{ m.providers }} 个供应商
-            </el-tag>
+            <div>
+              <el-tag :type="m.enabled ? 'success' : 'info'" effect="plain" size="small">
+                {{ m.enabled }} / {{ m.providers }} 个供应商
+              </el-tag>
+              <div v-if="m.conflict" class="hint" style="color: #e6a23c">
+                多供应商能力配置不一致，以首个启用供应商为准
+              </div>
+            </div>
           </div>
           <el-empty v-if="!modelSummary.length" description="尚未配置模型" :image-size="60" />
           <div class="hint" style="text-align: left">
@@ -99,6 +107,80 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <el-dialog v-model="capVisible" title="模型能力配置" width="760px" destroy-on-close>
+      <el-alert type="info" :closable="false" style="margin-bottom: 12px"
+                title="这里的配置会原样写入各用户 opencode.json 的 provider.iwk.models，客户端约 10 分钟内自动同步生效。" />
+      <el-tabs v-model="capTab" :before-leave="beforeTabLeave">
+        <el-tab-pane label="可视化" name="visual">
+          <el-form label-width="120px">
+            <el-form-item label="模型ID">
+              <el-input v-model="capModel.id" style="width: 260px" />
+            </el-form-item>
+            <el-form-item label="显示名">
+              <el-input v-model="capModel.name" style="width: 260px" placeholder="留空则使用模型ID" />
+            </el-form-item>
+            <el-form-item label="图片输入">
+              <el-switch v-model="imageOn" />
+              <span class="hint" style="margin-left: 10px">
+                开启后下发 attachment 与 modalities.input=image
+              </span>
+            </el-form-item>
+            <el-form-item label="思考模式">
+              <el-switch v-model="reasoningOn" />
+              <span class="hint" style="margin-left: 10px">
+                开启后桌面端才提供思考；强度档位需在下方配置
+              </span>
+            </el-form-item>
+            <el-form-item label="思考强度档位">
+              <div style="width: 100%">
+                <div v-for="(v, k) in variantRows" :key="k" class="variant-row">
+                  <el-input v-model="v.name" placeholder="档位名，如 low" style="width: 150px" />
+                  <el-select v-model="v.effort" placeholder="reasoningEffort" clearable
+                             style="width: 170px">
+                    <el-option v-for="e in EFFORT_OPTIONS" :key="e" :label="e" :value="e" />
+                  </el-select>
+                  <el-tag v-if="Object.keys(v.extra || {}).length" size="small" type="warning"
+                          effect="plain">含自定义键</el-tag>
+                  <el-button type="danger" :icon="Minus" circle size="small"
+                             @click="variantRows.splice(k, 1)" />
+                </div>
+                <el-button size="small" :icon="Plus" @click="addVariant">添加档位</el-button>
+                <div class="hint">
+                  档位作为 variants 下发；reasoningEffort 会被转成请求体的 reasoning_effort，
+                  档位内的其他键原样透传。
+                </div>
+              </div>
+            </el-form-item>
+            <el-form-item label="上下文窗口">
+              <el-input-number v-model="contextLimit" :min="0" :step="1000" :controls="false"
+                               style="width: 180px" />
+              <span class="hint" style="margin-left: 10px">token 数，0 表示不限制（同时关闭自动压缩）</span>
+            </el-form-item>
+            <el-form-item label="最大输出">
+              <el-input-number v-model="outputLimit" :min="0" :step="1000" :controls="false"
+                               style="width: 180px" />
+              <span class="hint" style="margin-left: 10px">token 数，0 表示按客户端默认 32000</span>
+            </el-form-item>
+            <el-form-item label="温度">
+              <el-switch v-model="temperatureOn" />
+              <span class="hint" style="margin-left: 10px">开启后桌面端显示温度调节</span>
+            </el-form-item>
+          </el-form>
+        </el-tab-pane>
+        <el-tab-pane label="原始 JSON" name="raw">
+          <el-input v-model="capRaw" type="textarea" :rows="16" spellcheck="false"
+                    @input="capRawDirty = true" />
+          <div class="hint">
+            编辑整份模型配置（id 必填，未知字段原样下发）。若此处有改动，应用时以原始 JSON 为准。
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+      <template #footer>
+        <el-button @click="capVisible = false">取消</el-button>
+        <el-button type="primary" @click="applyCap">应用</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -118,6 +200,8 @@ const saving = ref(false)
 const testing = ref(false)
 const probingId = ref('')
 
+const EFFORT_OPTIONS = ['minimal', 'low', 'medium', 'high']
+
 const enabledCount = computed(() => form.upstreams.filter((u) => u.enabled).length)
 const modelSummary = computed(() => {
   const map = new Map()
@@ -125,12 +209,16 @@ const modelSummary = computed(() => {
     for (const m of u.models || []) {
       const mid = (m.id || '').trim()
       if (!mid) continue
+      const sig = JSON.stringify({ ...m, id: mid })
       const item = map.get(mid) || {
         id: mid,
         name: (m.name || '').trim() || mid,
         providers: 0,
         enabled: 0,
+        sig,
+        conflict: false,
       }
+      if (item.sig !== sig) item.conflict = true
       item.providers += 1
       if (u.enabled) item.enabled += 1
       if ((!item.name || item.name === item.id) && (m.name || '').trim()) {
@@ -141,6 +229,169 @@ const modelSummary = computed(() => {
   }
   return [...map.values()].sort((a, b) => a.id.localeCompare(b.id))
 })
+
+// ---------- 模型能力配置（可视化 + 原始 JSON） ----------
+const capVisible = ref(false)
+const capTab = ref('visual')
+const capModel = ref({ id: '', name: '' })
+const capRaw = ref('')
+const capRawDirty = ref(false)
+const variantRows = ref([])
+const capTarget = ref(null)
+
+function capSummary(m) {
+  const parts = []
+  if (m.attachment === true || (m.modalities?.input || []).includes('image')) parts.push('图片')
+  if (m.reasoning) {
+    const names = Object.keys(m.variants || {})
+    parts.push(names.length ? `思考(${names.join('/')})` : '思考')
+  }
+  const ctx = m.limit?.context
+  if (ctx) parts.push(`${Math.round(ctx / 1000)}K`)
+  if (m.temperature) parts.push('温度')
+  return parts.join(' · ')
+}
+
+function rebuildVariantRows() {
+  const variants = capModel.value?.variants || {}
+  variantRows.value = Object.entries(variants).map(([name, raw]) => {
+    const body = raw && typeof raw === 'object' ? raw : {}
+    const effort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort : ''
+    const extra = { ...body }
+    if (effort) delete extra.reasoningEffort
+    return { name, effort, extra }
+  })
+}
+
+function syncRaw() {
+  capRaw.value = JSON.stringify(capModel.value, null, 2)
+  capRawDirty.value = false
+}
+
+function parseRaw() {
+  let obj
+  try {
+    obj = JSON.parse(capRaw.value)
+  } catch (e) {
+    ElMessage.error(`JSON 解析失败：${e.message}`)
+    return false
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    ElMessage.error('模型配置必须是 JSON 对象')
+    return false
+  }
+  capModel.value = obj
+  rebuildVariantRows()
+  capRawDirty.value = false
+  return true
+}
+
+function beforeTabLeave(activeName, oldActiveName) {
+  if (activeName === 'raw') {
+    syncRaw()
+    return true
+  }
+  if (oldActiveName === 'raw' && capRawDirty.value) return parseRaw()
+  return true
+}
+
+function openCap(u, j) {
+  capTarget.value = { u, j }
+  capModel.value = JSON.parse(JSON.stringify(u.models[j] || { id: '', name: '' }))
+  rebuildVariantRows()
+  syncRaw()
+  capTab.value = 'visual'
+  capVisible.value = true
+}
+
+function addVariant() {
+  variantRows.value.push({ name: '', effort: '', extra: {} })
+}
+
+function setLimit(key, val) {
+  const m = capModel.value
+  const n = Number(val) || 0
+  const limit = { ...(m.limit || {}) }
+  if (n > 0) limit[key] = n
+  else delete limit[key]
+  if (Object.keys(limit).length) m.limit = limit
+  else delete m.limit
+}
+
+const imageOn = computed({
+  get: () => {
+    const m = capModel.value || {}
+    return m.attachment === true || (m.modalities?.input || []).includes('image')
+  },
+  set: (v) => {
+    const m = capModel.value
+    if (v) {
+      m.attachment = true
+      const input = Array.from(new Set([...(m.modalities?.input || ['text']), 'image']))
+      m.modalities = { ...(m.modalities || {}), input }
+    } else {
+      delete m.attachment
+      if (m.modalities?.input) {
+        const input = m.modalities.input.filter((x) => x !== 'image')
+        const mods = { ...m.modalities }
+        if (input.length) mods.input = input
+        else delete mods.input
+        if (Object.keys(mods).length) m.modalities = mods
+        else delete m.modalities
+      }
+    }
+  },
+})
+
+const reasoningOn = computed({
+  get: () => capModel.value?.reasoning === true,
+  set: (v) => {
+    if (v) capModel.value.reasoning = true
+    else delete capModel.value.reasoning
+  },
+})
+
+const temperatureOn = computed({
+  get: () => capModel.value?.temperature === true,
+  set: (v) => {
+    if (v) capModel.value.temperature = true
+    else delete capModel.value.temperature
+  },
+})
+
+const contextLimit = computed({
+  get: () => capModel.value?.limit?.context ?? 0,
+  set: (v) => setLimit('context', v),
+})
+
+const outputLimit = computed({
+  get: () => capModel.value?.limit?.output ?? 0,
+  set: (v) => setLimit('output', v),
+})
+
+function applyCap() {
+  if (capTab.value === 'raw' && capRawDirty.value && !parseRaw()) return
+  const m = { ...capModel.value }
+  const variants = {}
+  for (const r of variantRows.value) {
+    const name = (r.name || '').trim()
+    if (!name) continue
+    const body = { ...(r.extra || {}) }
+    if (r.effort) body.reasoningEffort = r.effort
+    variants[name] = body
+  }
+  if (Object.keys(variants).length) m.variants = variants
+  else delete m.variants
+  m.id = (m.id || '').trim()
+  m.name = (m.name || '').trim()
+  if (!m.id) {
+    ElMessage.warning('模型ID不能为空')
+    return
+  }
+  const { u, j } = capTarget.value
+  u.models[j] = m
+  capVisible.value = false
+}
 
 function addUpstream() {
   form.upstreams.push({
@@ -226,8 +477,9 @@ function buildPayload() {
     ...u,
     name: (u.name || '').trim(),
     base_url: (u.base_url || '').trim().replace(/\/$/, ''),
+    // 保留模型能力字段（attachment/reasoning/limit/modalities/variants 等）
     models: (u.models || [])
-      .map((m) => ({ id: (m.id || '').trim(), name: (m.name || '').trim() }))
+      .map((m) => ({ ...m, id: (m.id || '').trim(), name: (m.name || '').trim() }))
       .filter((m) => m.id),
   }))
   return {
@@ -300,6 +552,7 @@ onMounted(load)
 .provider-head { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
 .up-row { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
 .model-row { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
+.variant-row { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
 .models-title {
   display: flex; justify-content: space-between; align-items: center;
   font-size: 13px; font-weight: 600; margin: 4px 0 8px;

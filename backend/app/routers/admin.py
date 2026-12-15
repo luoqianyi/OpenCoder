@@ -384,7 +384,14 @@ def _derive_models(upstreams: list[dict], fallback: list[dict]) -> list[dict] | 
     for u in upstreams:
         models = u.get("models") if "models" in u else fallback
         for m in models or []:
-            out.setdefault(m["id"], {"id": m["id"], "name": m.get("name") or m["id"]})
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if not mid:
+                continue
+            # 保留能力字段：全局列表既是排序依据，也是旧供应商的回退来源
+            out.setdefault(mid, {**m, "id": mid,
+                                "name": str(m.get("name") or "").strip() or mid})
     ordered, seen = [], set()
     for m in fallback or []:
         mid = str(m.get("id") or "").strip() if isinstance(m, dict) else ""

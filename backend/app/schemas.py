@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import date, datetime
 
@@ -6,6 +7,88 @@ from pydantic import BaseModel, Field, field_validator
 USERNAME_RE = re.compile(r"^\d{5}$")
 IWK_RE = re.compile(r"^IWKREQ-(\d{8})-(\d{4})$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# opencode 模型能力字段（v1 provider schema）
+MODEL_BOOL_FIELDS = ("attachment", "reasoning", "temperature", "tool_call", "interleaved")
+MODEL_LIMIT_FIELDS = ("context", "input", "output")
+MODEL_MODALITIES = ("text", "audio", "image", "video", "pdf")
+MODEL_MAX_BYTES = 16384  # 单个模型配置体积上限，防止原始 JSON 被滥用
+
+
+def normalize_model(m, *, label: str = "模型") -> dict:
+    """归一化单个模型配置：保留 opencode 高级能力字段，未知字段原样透传。
+
+    已知字段做类型校验（布尔 / 非负整数 / 字符串数组 / 对象映射），
+    其余字段不解释、不裁剪，作为“原始 JSON”入口下发到客户端 opencode.json。
+    """
+    if not isinstance(m, dict):
+        raise ValueError(f"{label}项必须是对象")
+    mid = str(m.get("id", "")).strip()
+    if not mid:
+        raise ValueError(f"{label}ID不能为空")
+    out = {"id": mid, "name": str(m.get("name", "")).strip() or mid}
+
+    for key in MODEL_BOOL_FIELDS:
+        if key in m:
+            if not isinstance(m[key], bool):
+                raise ValueError(f"模型 {mid} 的 {key} 必须是布尔值")
+            out[key] = m[key]
+
+    if "limit" in m:
+        limit = m["limit"]
+        if not isinstance(limit, dict):
+            raise ValueError(f"模型 {mid} 的 limit 必须是对象")
+        norm = {}
+        for key in MODEL_LIMIT_FIELDS:
+            if key in limit:
+                val = limit[key]
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise ValueError(f"模型 {mid} 的 limit.{key} 必须是非负整数")
+                norm[key] = val
+        out["limit"] = norm
+
+    if "modalities" in m:
+        mods = m["modalities"]
+        if not isinstance(mods, dict):
+            raise ValueError(f"模型 {mid} 的 modalities 必须是对象")
+        norm = {}
+        for key in ("input", "output"):
+            if key in mods:
+                vals = mods[key]
+                if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                    raise ValueError(f"模型 {mid} 的 modalities.{key} 必须是字符串数组")
+                bad = [v for v in vals if v not in MODEL_MODALITIES]
+                if bad:
+                    raise ValueError(f"模型 {mid} 的 modalities.{key} 只能包含 "
+                                     f"{'/'.join(MODEL_MODALITIES)}")
+                norm[key] = list(dict.fromkeys(vals))
+        out["modalities"] = norm
+
+    if "variants" in m:
+        variants = m["variants"]
+        if not isinstance(variants, dict) or not all(isinstance(v, dict) for v in variants.values()):
+            raise ValueError(f"模型 {mid} 的 variants 必须是「名称 -> 对象」映射")
+        out["variants"] = variants
+
+    if "options" in m:
+        if not isinstance(m["options"], dict):
+            raise ValueError(f"模型 {mid} 的 options 必须是对象")
+        out["options"] = m["options"]
+
+    if "headers" in m:
+        headers = m["headers"]
+        if (not isinstance(headers, dict)
+                or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items())):
+            raise ValueError(f"模型 {mid} 的 headers 必须是「字符串 -> 字符串」映射")
+        out["headers"] = headers
+
+    for key, value in m.items():
+        if key not in ("id", "name") and key not in out:
+            out[key] = value
+
+    if len(json.dumps(out, ensure_ascii=False)) > MODEL_MAX_BYTES:
+        raise ValueError(f"模型 {mid} 的配置超过 {MODEL_MAX_BYTES} 字节上限")
+    return out
 
 
 def valid_iwk_ticket(s: str) -> bool:
@@ -176,16 +259,11 @@ class SettingsIn(BaseModel):
                     raise ValueError(f"供应商 {uid} 的模型列表必须是数组")
                 models, mseen = [], set()
                 for m in raw:
-                    if not isinstance(m, dict):
-                        raise ValueError(f"供应商 {uid} 的模型项必须是对象")
-                    mid = str(m.get("id", "")).strip()
-                    if not mid:
-                        raise ValueError(f"供应商 {uid} 的模型ID不能为空")
-                    if mid in mseen:
-                        raise ValueError(f"供应商 {uid} 的模型ID重复：{mid}")
-                    mseen.add(mid)
-                    models.append({"id": mid,
-                                   "name": str(m.get("name", "")).strip() or mid})
+                    norm = normalize_model(m, label=f"供应商 {uid} 的模型")
+                    if norm["id"] in mseen:
+                        raise ValueError(f"供应商 {uid} 的模型ID重复：{norm['id']}")
+                    mseen.add(norm["id"])
+                    models.append(norm)
                 item["models"] = models
             result.append(item)
         return result
@@ -195,14 +273,11 @@ class SettingsIn(BaseModel):
     def check_models(cls, v: list[dict]) -> list[dict]:
         result, seen = [], set()
         for m in v:
-            mid = str(m.get("id", "")).strip()
-            name = str(m.get("name", "")).strip() or mid
-            if not mid:
-                raise ValueError("模型ID不能为空")
-            if mid in seen:
-                raise ValueError(f"模型ID重复：{mid}")
-            seen.add(mid)
-            result.append({"id": mid, "name": name})
+            norm = normalize_model(m)
+            if norm["id"] in seen:
+                raise ValueError(f"模型ID重复：{norm['id']}")
+            seen.add(norm["id"])
+            result.append(norm)
         return result
 
 

@@ -187,7 +187,8 @@ def register_device(body: DeviceRegisterIn, request: Request, db: Session = Depe
     settings = get_settings(db)
     gw = _gateway_url(request, db)
     client_models = available_models(settings)
-    models = {m["id"]: {"name": m["name"]} for m in client_models}
+    # 下发完整模型对象（能力字段原样写入客户端 opencode.json），键即模型 ID
+    models = {m["id"]: {k: v for k, v in m.items() if k != "id"} for m in client_models}
     provider = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "IWK 内网大模型",
@@ -199,8 +200,7 @@ def register_device(body: DeviceRegisterIn, request: Request, db: Session = Depe
     }
     config = {"provider": {"iwk": provider}}
     if models:
-        first = settings["models"][0]["id"]
-        config["model"] = f"iwk/{first}"
+        config["model"] = f"iwk/{client_models[0]['id']}"
 
     payload = {
         "device_token": device_token,

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from .config import DEFAULT_SETTINGS
 from .models import AuditLog, Setting, User
+from .schemas import normalize_model
 
 
 def audit(db: Session, *, user: User | None = None, username: str | None = None,
@@ -33,14 +34,16 @@ def get_settings(db: Session) -> dict:
 
 
 def _norm_models(models) -> list[dict]:
-    """归一化模型列表为 [{"id","name"}]，忽略空项。"""
+    """归一化模型列表（保留能力字段），忽略空项；非法项退化为仅 id/name。"""
     out = []
     for m in models or []:
         if isinstance(m, dict):
-            mid = str(m.get("id") or "").strip()
-            if not mid:
-                continue
-            out.append({"id": mid, "name": str(m.get("name") or "").strip() or mid})
+            try:
+                out.append(normalize_model(m))
+            except ValueError:
+                mid = str(m.get("id") or "").strip()
+                if mid:
+                    out.append({"id": mid, "name": str(m.get("name") or "").strip() or mid})
         elif isinstance(m, str) and m.strip():
             out.append({"id": m.strip(), "name": m.strip()})
     return out
