@@ -210,6 +210,11 @@ class UserStatusIn(BaseModel):
     status: str = Field(pattern="^(active|disabled)$")
 
 
+class AdminSetPasswordIn(BaseModel):
+    """管理员修改指定用户的登录密码。"""
+    new_password: str = Field(min_length=6, max_length=64)
+
+
 class UserTokenLimitIn(BaseModel):
     token_limit: int = Field(default=0, ge=0)  # 0 表示不限制
 

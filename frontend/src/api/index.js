@@ -12,9 +12,17 @@ api.interceptors.request.use((config) => {
 
 api.interceptors.response.use(
   (resp) => resp,
-  (err) => {
+  async (err) => {
     const status = err.response?.status
-    const detail = err.response?.data?.detail
+    let detail = err.response?.data?.detail
+    // 文件下载（responseType: blob）失败时响应体是 Blob，需要解析出后端返回的 detail
+    if (typeof Blob !== 'undefined' && err.response?.data instanceof Blob) {
+      try {
+        detail = JSON.parse(await err.response.data.text())?.detail
+      } catch {
+        // 非 JSON 响应体（如网关返回的 HTML），沿用默认提示
+      }
+    }
     if (status === 401) {
       localStorage.removeItem('oc_token')
       localStorage.removeItem('oc_user')

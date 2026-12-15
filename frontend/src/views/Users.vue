@@ -9,6 +9,8 @@
         <el-button type="primary" :icon="Search" @click="query">查询</el-button>
         <el-button :icon="Refresh" @click="query">刷新</el-button>
         <el-button type="success" :icon="Plus" @click="openCreate">新增用户</el-button>
+        <el-button type="primary" plain :icon="Upload" @click="openImport">批量增加用户</el-button>
+        <el-button :icon="Download" @click="downloadTemplate">下载新增用户模板</el-button>
       </div>
     </template>
 
@@ -67,21 +69,29 @@
           <el-button v-if="row.role !== 'admin'" type="primary" link @click="openQuota(row)">
             配额
           </el-button>
-          <el-button v-if="row.role !== 'admin'" type="primary" link @click="resetPwd(row)">
-            重置密码
+          <el-button v-if="row.role !== 'admin'" type="primary" link @click="openPwd(row)">
+            修改密码
           </el-button>
         </template>
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="pwdResultVisible" title="密码已重置" width="420px">
-      <p>新密码：</p>
-      <el-input :model-value="newPassword" readonly>
-        <template #append>
-          <el-button @click="copyPwd">复制</el-button>
-        </template>
-      </el-input>
-      <p style="color:#909399;font-size:12px">请将新密码告知用户，并提醒其尽快修改。</p>
+    <el-dialog v-model="pwdVisible" title="修改密码" width="420px">
+      <p v-if="pwdRow">正在修改用户 <b>{{ pwdRow.username }}</b> 的登录密码</p>
+      <el-form label-width="100px" style="margin-top: 12px">
+        <el-form-item label="新密码" required>
+          <el-input v-model="pwdForm.new_password" type="password" show-password
+                    placeholder="至少 6 位" />
+        </el-form-item>
+        <el-form-item label="确认新密码" required>
+          <el-input v-model="pwdForm.confirm" type="password" show-password
+                    placeholder="再次输入新密码" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="pwdVisible = false">取消</el-button>
+        <el-button type="primary" :loading="pwdSaving" @click="submitPwd">保存</el-button>
+      </template>
     </el-dialog>
 
     <el-dialog v-model="createVisible" title="新增用户" width="480px">
@@ -102,6 +112,44 @@
       <template #footer>
         <el-button @click="createVisible = false">取消</el-button>
         <el-button type="primary" :loading="creating" @click="submitCreate">创建</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="importVisible" title="批量增加用户" width="620px">
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px"
+                title="请上传 .xlsx 文件：工号必填（五位数字），邮箱与 IWK工单号选填；初始密码统一为 123456。" />
+      <div class="import-picker">
+        <input ref="fileInput" type="file" accept=".xlsx" style="display: none"
+               @change="onFileSelected" />
+        <el-button :icon="Upload" @click="pickFile">选择 Excel 文件</el-button>
+        <span class="import-file-name">{{ importFileName || '未选择文件' }}</span>
+      </div>
+      <p style="color:#909399;font-size:12px;margin: 8px 0 0">
+        重复的工号（表格内重复、系统中已存在）会自动跳过；格式有误或插入失败的行会逐行回显原因，不影响其他行。
+      </p>
+
+      <div v-if="importResult" class="import-result">
+        <el-alert :type="importResult.failed ? 'warning' : 'success'" :closable="false" show-icon
+                  :title="`共 ${importResult.total} 行：成功 ${importResult.created}，跳过 ${importResult.skipped}，失败 ${importResult.failed}`" />
+        <el-table v-if="importIssues.length" :data="importIssues" size="small" max-height="260"
+                  style="margin-top: 10px">
+          <el-table-column prop="row" label="行号" width="70" />
+          <el-table-column prop="username" label="工号" width="110" />
+          <el-table-column label="结果" width="80">
+            <template #default="{ row }">
+              <el-tag :type="row.status === 'skipped' ? 'info' : 'danger'" size="small">
+                {{ row.status === 'skipped' ? '跳过' : '失败' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="reason" label="原因" min-width="200" />
+        </el-table>
+        <p v-else style="color:#67c23a;font-size:12px;margin: 10px 0 0">全部行均导入成功。</p>
+      </div>
+
+      <template #footer>
+        <el-button @click="importVisible = false">关闭</el-button>
+        <el-button type="primary" :loading="importing" @click="submitImport">开始导入</el-button>
       </template>
     </el-dialog>
 
@@ -130,20 +178,30 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { Download, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import dayjs from 'dayjs'
 import api from '../api'
 
 const items = ref([])
 const keyword = ref('')
 const loading = ref(false)
-const pwdResultVisible = ref(false)
-const newPassword = ref('')
+const pwdVisible = ref(false)
+const pwdRow = ref(null)
+const pwdSaving = ref(false)
+const pwdForm = ref({ new_password: '', confirm: '' })
 const createVisible = ref(false)
 const creating = ref(false)
 const createForm = ref({ username: '', password: '', email: '', iwk_ticket: '' })
+const importVisible = ref(false)
+const importing = ref(false)
+const importFile = ref(null)
+const fileInput = ref(null)
+const importResult = ref(null)
+const importFileName = computed(() => importFile.value?.name || '')
+const importIssues = computed(() =>
+  (importResult.value?.items || []).filter((i) => i.status !== 'created'))
 const quotaVisible = ref(false)
 const quotaRow = ref(null)
 const quotaValue = ref(0)
@@ -225,16 +283,98 @@ async function toggleStatus(row) {
   query()
 }
 
-async function resetPwd(row) {
-  const { data } = await api.post(`/admin/users/${row.id}/reset-password`)
-  newPassword.value = data.new_password
-  pwdResultVisible.value = true
+function openPwd(row) {
+  pwdRow.value = row
+  pwdForm.value = { new_password: '', confirm: '' }
+  pwdVisible.value = true
 }
 
-async function copyPwd() {
-  await navigator.clipboard.writeText(newPassword.value)
-  ElMessage.success('已复制')
+async function submitPwd() {
+  const f = pwdForm.value
+  if (!f.new_password || f.new_password.length < 6) {
+    ElMessage.warning('新密码至少 6 位')
+    return
+  }
+  if (f.new_password.length > 64) {
+    ElMessage.warning('新密码不能超过 64 位')
+    return
+  }
+  if (f.new_password !== f.confirm) {
+    ElMessage.warning('两次输入的新密码不一致')
+    return
+  }
+  pwdSaving.value = true
+  try {
+    await api.patch(`/admin/users/${pwdRow.value.id}/password`, { new_password: f.new_password })
+    ElMessage.success('密码已修改')
+    pwdVisible.value = false
+  } finally {
+    pwdSaving.value = false
+  }
+}
+
+function openImport() {
+  importFile.value = null
+  importResult.value = null
+  importVisible.value = true
+}
+
+function pickFile() {
+  fileInput.value.value = ''
+  fileInput.value.click()
+}
+
+function onFileSelected(e) {
+  importFile.value = e.target.files?.[0] || null
+  importResult.value = null
+}
+
+async function submitImport() {
+  if (!importFile.value) {
+    ElMessage.warning('请先选择 Excel 文件')
+    return
+  }
+  const fd = new FormData()
+  fd.append('file', importFile.value)
+  importing.value = true
+  try {
+    const { data } = await api.post('/admin/users/import', fd)
+    importResult.value = data
+    ElMessage.success(`导入完成：成功 ${data.created}，跳过 ${data.skipped}，失败 ${data.failed}`)
+    query()
+  } finally {
+    importing.value = false
+  }
+}
+
+async function downloadTemplate() {
+  const { data } = await api.get('/admin/users/template', { responseType: 'blob' })
+  const url = URL.createObjectURL(data)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = '新增用户模板.xlsx'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 onMounted(query)
 </script>
+
+<style scoped>
+.import-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.import-file-name {
+  color: #606266;
+  font-size: 13px;
+}
+
+.import-result {
+  margin-top: 14px;
+}
+</style>

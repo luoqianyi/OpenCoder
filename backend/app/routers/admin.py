@@ -1,22 +1,32 @@
-import secrets
-import string
 import time
+from io import BytesIO
+from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from openpyxl import Workbook, load_workbook
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..audit import (audit, available_models, enabled_upstreams, get_settings,
                      save_settings)
 from ..deps import get_client_ip, get_db, require_admin
 from ..models import ApiCall, AuditLog, User
-from ..schemas import (ModelProbeIn, RegisterIn, SettingsIn, UserConcurrencyLimitIn,
-                       UserStatusIn, UserTokenLimitIn)
+from ..schemas import (EMAIL_RE, USERNAME_RE, AdminSetPasswordIn, ModelProbeIn, RegisterIn,
+                       SettingsIn, UserConcurrencyLimitIn, UserStatusIn, UserTokenLimitIn,
+                       valid_iwk_ticket)
 from ..security import hash_password
 
 router = APIRouter(prefix="/api/admin", tags=["admin"],
                    dependencies=[Depends(require_admin)])
+
+# ---------- 批量新增用户 ----------
+BATCH_INIT_PASSWORD = "123456"       # 批量新增用户的统一初始密码
+IMPORT_MAX_ROWS = 2000               # 单次导入的数据行上限
+IMPORT_MAX_BYTES = 5 * 1024 * 1024   # 单次上传文件大小上限
+TEMPLATE_SHEET = "用户名单"
+TEMPLATE_HEADERS = ["工号", "邮箱", "IWK工单号"]
 
 
 # ---------- 用户管理 ----------
@@ -85,6 +95,180 @@ def create_user(body: RegisterIn, request: Request,
     return {"id": u.id, "username": u.username}
 
 
+def _cell_text(value) -> str:
+    """单元格值转文本：Excel 中的数字型工号（10001 / 10001.0）还原为整数字符串。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else str(value)
+    return str(value).strip()
+
+
+def _header_columns(header) -> dict[str, int]:
+    """按表头名称定位列下标：工号 / 邮箱 / IWK工单号。"""
+    cols: dict[str, int] = {}
+    for i, cell in enumerate(header or ()):
+        name = _cell_text(cell).replace(" ", "").lower()
+        if not name:
+            continue
+        if "工号" in name or name in ("账号", "用户名", "username"):
+            cols.setdefault("username", i)
+        elif "邮箱" in name or "email" in name:
+            cols.setdefault("email", i)
+        elif "iwk" in name or "工单" in name:
+            cols.setdefault("iwk_ticket", i)
+    return cols
+
+
+@router.get("/users/template")
+def download_user_template():
+    """下载批量新增用户模板（xlsx）。"""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = TEMPLATE_SHEET
+    ws.append(TEMPLATE_HEADERS)
+    ws.freeze_panes = "A2"
+    for col, width in zip("ABC", (14, 30, 28)):
+        ws.column_dimensions[col].width = width
+    guide = wb.create_sheet("填写说明")
+    for line in (
+        ["批量新增用户填写说明"],
+        [f"1. 请在“{TEMPLATE_SHEET}”工作表中填写，表头行（第 1 行）不要修改或删除。"],
+        [f"2. 工号：必填，五位数字，例如 10001；初始密码统一为 {BATCH_INIT_PASSWORD}。"],
+        ["3. 邮箱：选填，填写时须为正确邮箱格式，例如 name@company.com。"],
+        ["4. IWK工单号：选填，填写时格式为 IWKREQ-年月日-四位数，例如 IWKREQ-20261120-0008。"],
+        ["5. 表格内重复的工号、系统中已存在的工号会自动跳过，并在导入结果中说明原因。"],
+        ["6. 格式有误或插入失败的行不影响其他行，导入结果会逐行回显失败原因。"],
+        [f"7. 仅支持 .xlsx 格式（Excel 2007 及以上），单次最多 {IMPORT_MAX_ROWS} 行。"],
+    ):
+        guide.append(line)
+    guide.column_dimensions["A"].width = 76
+    buf = BytesIO()
+    wb.save(buf)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition":
+                 "attachment; filename=\"user-import-template.xlsx\"; "
+                 f"filename*=UTF-8''{quote('新增用户模板.xlsx')}"},
+    )
+
+
+@router.post("/users/import")
+def import_users(request: Request, file: UploadFile = File(...),
+                 admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """批量新增用户：上传 xlsx，工号须为五位数字，初始密码统一为 BATCH_INIT_PASSWORD。
+
+    表内重复或系统中已存在的工号自动跳过；格式错误、插入失败的行逐行回显原因，不影响其他行。
+    """
+    name = (file.filename or "").strip().lower()
+    if not name.endswith(".xlsx"):
+        raise HTTPException(status_code=400,
+                            detail="仅支持 .xlsx 格式，请使用下载的模板（Excel 2007 及以上）")
+    raw = file.file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(raw) > IMPORT_MAX_BYTES:
+        raise HTTPException(status_code=400,
+                            detail=f"文件过大，单次最多 {IMPORT_MAX_BYTES // 1024 // 1024} MB")
+    try:
+        wb = load_workbook(BytesIO(raw), read_only=True, data_only=True)
+        try:
+            ws = wb[TEMPLATE_SHEET] if TEMPLATE_SHEET in wb.sheetnames else wb.active
+            rows = list(ws.iter_rows(values_only=True))
+        finally:
+            wb.close()
+    except Exception:
+        raise HTTPException(status_code=400, detail="文件无法解析，请确认是有效的 .xlsx 文件")
+
+    if not rows:
+        raise HTTPException(status_code=400, detail="表格为空，请按模板填写后再上传")
+    cols = _header_columns(rows[0])
+    if "username" not in cols:
+        raise HTTPException(status_code=400,
+                            detail="未找到“工号”列，请使用下载的模板"
+                                   "（表头：工号 / 邮箱 / IWK工单号）")
+    body = rows[1:]
+    if len(body) > IMPORT_MAX_ROWS:
+        raise HTTPException(status_code=400, detail=f"数据行过多，单次最多 {IMPORT_MAX_ROWS} 行")
+
+    results: list[dict] = []
+    pending: list[dict] = []
+    seen: set[str] = set()
+    for row_no, row in enumerate(body, start=2):
+        cells = {k: (_cell_text(row[i]) if i < len(row) else "") for k, i in cols.items()}
+        if not any(cells.values()):
+            continue  # 全空行忽略
+        username = cells.get("username", "")
+        email = cells.get("email", "")
+        iwk = cells.get("iwk_ticket", "")
+        item = {"row": row_no, "username": username, "email": email, "iwk_ticket": iwk,
+                "status": "created", "reason": ""}
+        results.append(item)
+        if not username:
+            item.update(status="failed", reason="工号为空")
+        elif not USERNAME_RE.fullmatch(username):
+            item.update(status="failed", reason="工号必须为五位数字")
+        elif username in seen:
+            item.update(status="skipped", reason="表格内工号重复")
+        elif email and not EMAIL_RE.fullmatch(email):
+            item.update(status="failed", reason="邮箱格式不正确")
+        elif len(email) > 256:
+            item.update(status="failed", reason="邮箱长度不能超过 256 个字符")
+        elif iwk and not valid_iwk_ticket(iwk):
+            item.update(status="failed",
+                        reason="IWK工单号格式应为 IWKREQ-年月日-四位数，"
+                               "且日期在 2020-01-01 至今天之间")
+        else:
+            seen.add(username)
+            pending.append(item)
+
+    if not results:
+        raise HTTPException(status_code=400, detail="表格中没有数据行，请填写后再上传")
+
+    # 系统中已存在的工号直接跳过
+    names = [it["username"] for it in pending]
+    existing: set[str] = set()
+    for i in range(0, len(names), 500):
+        existing |= {u for (u,) in db.query(User.username)
+                       .filter(User.username.in_(names[i:i + 500])).all()}
+    to_insert = []
+    for it in pending:
+        if it["username"] in existing:
+            it.update(status="skipped", reason="系统中已存在该工号")
+        else:
+            to_insert.append(it)
+
+    if to_insert:
+        pw_hash = hash_password(BATCH_INIT_PASSWORD)  # 同一初始密码只计算一次哈希
+        for it in to_insert:
+            try:
+                with db.begin_nested():  # 逐行保存点：单行失败不影响其他行
+                    db.add(User(username=it["username"], password_hash=pw_hash,
+                                email=it["email"], iwk_ticket=it["iwk_ticket"],
+                                role="user", status="active"))
+                    db.flush()
+            except IntegrityError:
+                it.update(status="failed",
+                          reason="插入失败：该工号可能已被其他管理员同时创建")
+            except SQLAlchemyError:
+                it.update(status="failed", reason="插入失败：数据库写入异常，请稍后重试")
+        db.commit()
+
+    created = sum(1 for it in results if it["status"] == "created")
+    skipped = sum(1 for it in results if it["status"] == "skipped")
+    failed = sum(1 for it in results if it["status"] == "failed")
+    audit(db, user=admin, action="USER_IMPORT",
+          detail=f"批量新增用户：共 {len(results)} 行，成功 {created}，跳过 {skipped}，失败 {failed}",
+          ip=get_client_ip(request))
+    return {"total": len(results), "created": created, "skipped": skipped,
+            "failed": failed, "items": results}
+
+
 @router.patch("/users/{user_id}/concurrency-limit")
 def set_concurrency_limit(user_id: int, body: UserConcurrencyLimitIn, request: Request,
                           admin: User = Depends(require_admin), db: Session = Depends(get_db)):
@@ -116,19 +300,18 @@ def set_user_status(user_id: int, body: UserStatusIn, request: Request,
     return {"ok": True}
 
 
-@router.post("/users/{user_id}/reset-password")
-def reset_password(user_id: int, request: Request,
-                   admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+@router.patch("/users/{user_id}/password")
+def change_user_password(user_id: int, body: AdminSetPasswordIn, request: Request,
+                         admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """管理员修改指定用户的登录密码。"""
     u = db.get(User, user_id)
     if not u:
         raise HTTPException(status_code=404, detail="用户不存在")
-    alphabet = string.ascii_letters + string.digits
-    new_pw = "".join(secrets.choice(alphabet) for _ in range(10))
-    u.password_hash = hash_password(new_pw)
+    u.password_hash = hash_password(body.new_password)
     db.commit()
-    audit(db, user=admin, action="USER_RESET_PASSWORD", detail=f"重置用户 {u.username} 的密码",
+    audit(db, user=admin, action="USER_CHANGE_PASSWORD", detail=f"修改用户 {u.username} 的密码",
           ip=get_client_ip(request))
-    return {"new_password": new_pw}
+    return {"ok": True}
 
 
 # ---------- 审计日志 ----------
