@@ -6,8 +6,11 @@
                         start-placeholder="开始时间" end-placeholder="结束时间"
                         value-format="x" style="width: 340px" />
         <el-select v-if="auth.isAdmin" v-model="username" filterable remote clearable
+                   allow-create default-first-option
                    placeholder="工号（可输入模糊匹配）" :remote-method="searchUsers"
-                   style="width: 200px" />
+                   style="width: 200px">
+          <el-option v-for="u in userOptions" :key="u" :label="u" :value="u" />
+        </el-select>
         <el-select v-model="model" filterable clearable placeholder="模型" style="width: 180px">
           <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
         </el-select>

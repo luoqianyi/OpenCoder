@@ -28,8 +28,9 @@ def _base_query(user: User, username: str | None, db: Session):
     q = db.query(ApiCall, User.username).join(User, ApiCall.user_id == User.id)
     if user.role != "admin":
         q = q.filter(ApiCall.user_id == user.id)
-    elif username:
-        q = q.filter(User.username == username)
+    elif username and username.strip():
+        # 管理员按工号模糊筛选（与前端“可输入模糊匹配”一致）
+        q = q.filter(User.username.like(f"%{username.strip()}%"))
     return q
 
 
