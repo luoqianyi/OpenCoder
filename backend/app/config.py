@@ -43,7 +43,7 @@ TZ_OFFSET_SQL = "+08:00"
 
 # 请求内容存储上限
 PREVIEW_MAX_CHARS = 200           # 列表摘要长度
-STORE_MAX_CHARS = 8000            # 明细存储长度（超出截断）
+STORE_MAX_CHARS = 15000          # 明细存储长度（超出截断，头尾保留）
 
 # 设备 last_active_at 节流（秒）
 LAST_ACTIVE_THROTTLE = 30
@@ -58,6 +58,7 @@ DEFAULT_SETTINGS = {
     "skills": [],                 # [{"name","description","content"}]，下发为 skills/<name>/SKILL.md
     "mcps": [],                   # [{"name","config":{...}}]，合并进 opencode.json 的 mcp.servers
     "global_max_concurrency": 0,  # 全局并发上限，0 表示不限制
+    "call_retention_days": 0,     # 调用明细保留天数，0 表示不清理
     # 多上游模型服务：[{"id","name","base_url","api_key","weight","enabled"}]
     # 为空时回退到上面的 upstream_base_url / upstream_api_key 单上游配置
     "upstreams": [],

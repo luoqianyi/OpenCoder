@@ -108,11 +108,15 @@ def available_models(settings: dict) -> list[dict]:
 
 
 def config_version(settings: dict) -> str:
-    """客户端配置版本：模型/提示词/Skills/MCP 变化时改变。"""
+    """客户端配置版本：模型/提示词/Skills/MCP 变化时改变。
+
+    x_gateway 是网关侧采样覆盖，不影响客户端配置，不参与版本号计算。
+    """
     import hashlib
 
     payload = {
-        "models": sorted(available_models(settings), key=lambda m: m["id"]),
+        "models": sorted(({k: v for k, v in m.items() if k != "x_gateway"}
+                          for m in available_models(settings)), key=lambda m: m["id"]),
         "prompt": settings.get("system_prompt") or "",
         "skills": settings.get("skills") or [],
         "mcps": settings.get("mcps") or [],

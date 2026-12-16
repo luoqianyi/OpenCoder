@@ -187,8 +187,10 @@ def register_device(body: DeviceRegisterIn, request: Request, db: Session = Depe
     settings = get_settings(db)
     gw = _gateway_url(request, db)
     client_models = available_models(settings)
-    # 下发完整模型对象（能力字段原样写入客户端 opencode.json），键即模型 ID
-    models = {m["id"]: {k: v for k, v in m.items() if k != "id"} for m in client_models}
+    # 下发完整模型对象（能力字段原样写入客户端 opencode.json），键即模型 ID；
+    # x_gateway 是网关侧采样覆盖，不下发
+    models = {m["id"]: {k: v for k, v in m.items() if k not in ("id", "x_gateway")}
+              for m in client_models}
     provider = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "IWK 内网大模型",

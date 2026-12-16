@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -57,6 +58,17 @@ def _ensure_columns() -> None:
                         "UPDATE devices SET install_modes = 'desktop' "
                         "WHERE install_modes IS NULL OR install_modes = ''"))
             log.info("数据库迁移：devices 表已新增 install_modes 列并回填历史安装方式")
+    if "api_calls" in tables:
+        cols = {c["name"] for c in insp.get_columns("api_calls")}
+        if "response_content" not in cols:
+            with engine.begin() as conn:
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text("ALTER TABLE api_calls ADD COLUMN IF NOT EXISTS "
+                                      "response_content TEXT DEFAULT ''"))
+                else:
+                    conn.execute(text("ALTER TABLE api_calls ADD COLUMN response_content "
+                                      "TEXT DEFAULT ''"))
+            log.info("数据库迁移：api_calls 表已新增 response_content 列")
 
 
 def init_db() -> None:
@@ -82,10 +94,37 @@ def init_db() -> None:
         db.close()
 
 
+CLEANUP_INTERVAL_SECONDS = 3600  # 调用明细清理周期
+
+
+async def _cleanup_loop() -> None:
+    """后台定时清理过期调用明细（保留天数为 0 时不做任何事）。"""
+    while True:
+        try:
+            db = SessionLocal()
+            try:
+                deleted = calls.cleanup_expired(db)
+            finally:
+                db.close()
+            if deleted:
+                log.info("调用明细清理：删除过期记录 %d 条", deleted)
+        except Exception as exc:  # 清理失败不影响服务
+            log.warning("调用明细清理失败: %s", exc)
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    yield
+    task = asyncio.create_task(_cleanup_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="OpenCode 管理端", lifespan=lifespan)

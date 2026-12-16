@@ -1,10 +1,27 @@
+import time
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from ..audit import get_settings
+from ..content import unpack_text
 from ..deps import get_current_user, get_db
 from ..models import ApiCall, User
 
 router = APIRouter(prefix="/api/calls", tags=["calls"])
+
+
+def cleanup_expired(db: Session) -> int:
+    """按保留天数清理过期调用明细；0 表示不清理。返回删除条数。"""
+    days = int(get_settings(db).get("call_retention_days") or 0)
+    if days <= 0:
+        return 0
+    cutoff = time.time() - days * 86400
+    deleted = (db.query(ApiCall)
+                 .filter(ApiCall.created_at < cutoff)
+                 .delete(synchronize_session=False))
+    db.commit()
+    return int(deleted or 0)
 
 
 def _base_query(user: User, username: str | None, db: Session):
@@ -75,7 +92,8 @@ def call_detail(call_id: int, user: User = Depends(get_current_user),
         "id": c.id,
         "username": uname,
         "request_preview": c.request_preview,
-        "request_content": c.request_content,
+        "request_content": unpack_text(c.request_content),
+        "response_content": unpack_text(c.response_content),
         "model": c.model,
         "call_count": 1,
         "prompt_tokens": c.prompt_tokens,

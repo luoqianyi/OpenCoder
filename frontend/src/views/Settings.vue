@@ -75,6 +75,12 @@
                 0 表示不限制；超出时网关返回 429
               </span>
             </el-form-item>
+            <el-form-item label="明细保留天数">
+              <el-input-number v-model="form.call_retention_days" :min="0" :max="3650" />
+              <span style="margin-left: 8px; color: #909399; font-size: 12px">
+                0 表示不清理；超过天数的调用明细会被自动删除
+              </span>
+            </el-form-item>
             <el-form-item>
               <el-button @click="testConn" :loading="testing">测试连接</el-button>
               <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
@@ -166,13 +172,26 @@
               <el-switch v-model="temperatureOn" />
               <span class="hint" style="margin-left: 10px">开启后桌面端显示温度调节</span>
             </el-form-item>
+            <el-form-item label="网关温度">
+              <el-input-number v-model="gwTemperature" :min="0" :max="2" :step="0.1"
+                               :precision="2" :controls="false" style="width: 180px" />
+              <span class="hint" style="margin-left: 10px">
+                留空不覆盖；填写后网关转发前强制写入请求体 temperature，客户端无法调整
+              </span>
+            </el-form-item>
+            <el-form-item label="网关 top_p">
+              <el-input-number v-model="gwTopP" :min="0" :max="1" :step="0.05"
+                               :precision="2" :controls="false" style="width: 180px" />
+              <span class="hint" style="margin-left: 10px">留空不覆盖；同上，强制写入请求体 top_p</span>
+            </el-form-item>
           </el-form>
         </el-tab-pane>
         <el-tab-pane label="原始 JSON" name="raw">
           <el-input v-model="capRaw" type="textarea" :rows="16" spellcheck="false"
                     @input="capRawDirty = true" />
           <div class="hint">
-            编辑整份模型配置（id 必填，未知字段原样下发）。若此处有改动，应用时以原始 JSON 为准。
+            编辑整份模型配置（id 必填，未知字段原样下发；x_gateway 仅网关使用、不会写入客户端）。
+            若此处有改动，应用时以原始 JSON 为准。
           </div>
         </el-tab-pane>
       </el-tabs>
@@ -195,6 +214,7 @@ const form = reactive({
   gateway_public_url: '',
   online_threshold_minutes: 30,
   global_max_concurrency: 0,
+  call_retention_days: 0,
 })
 const saving = ref(false)
 const testing = ref(false)
@@ -249,6 +269,9 @@ function capSummary(m) {
   const ctx = m.limit?.context
   if (ctx) parts.push(`${Math.round(ctx / 1000)}K`)
   if (m.temperature) parts.push('温度')
+  const gw = m.x_gateway || {}
+  if (typeof gw.temperature === 'number') parts.push(`网关温度${gw.temperature}`)
+  if (typeof gw.top_p === 'number') parts.push(`top_p${gw.top_p}`)
   return parts.join(' · ')
 }
 
@@ -369,6 +392,26 @@ const outputLimit = computed({
   set: (v) => setLimit('output', v),
 })
 
+function setGateway(key, val) {
+  const m = capModel.value
+  const gw = { ...(m.x_gateway || {}) }
+  const n = val === null || val === undefined || val === '' ? null : Number(val)
+  if (n === null || Number.isNaN(n)) delete gw[key]
+  else gw[key] = n
+  if (Object.keys(gw).length) m.x_gateway = gw
+  else delete m.x_gateway
+}
+
+const gwTemperature = computed({
+  get: () => capModel.value?.x_gateway?.temperature ?? null,
+  set: (v) => setGateway('temperature', v),
+})
+
+const gwTopP = computed({
+  get: () => capModel.value?.x_gateway?.top_p ?? null,
+  set: (v) => setGateway('top_p', v),
+})
+
 function applyCap() {
   if (capTab.value === 'raw' && capRawDirty.value && !parseRaw()) return
   const m = { ...capModel.value }
@@ -431,6 +474,7 @@ async function load() {
   form.gateway_public_url = data.gateway_public_url
   form.online_threshold_minutes = data.online_threshold_minutes
   form.global_max_concurrency = data.global_max_concurrency || 0
+  form.call_retention_days = data.call_retention_days || 0
 }
 
 async function discoverModels(u) {

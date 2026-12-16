@@ -49,6 +49,7 @@ class ApiCall(Base):
     device_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("devices.id"), nullable=True, index=True)
     request_preview: Mapped[str] = mapped_column(Text, default="")   # 列表摘要
     request_content: Mapped[str] = mapped_column(Text, default="")   # 截断后的完整请求
+    response_content: Mapped[str] = mapped_column(Text, default="")  # 截断后的模型响应文本
     model: Mapped[str] = mapped_column(String(128), default="")
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)

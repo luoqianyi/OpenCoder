@@ -82,6 +82,9 @@ def normalize_model(m, *, label: str = "模型") -> dict:
             raise ValueError(f"模型 {mid} 的 headers 必须是「字符串 -> 字符串」映射")
         out["headers"] = headers
 
+    if "x_gateway" in m:
+        out["x_gateway"] = normalize_gateway_sampling(m["x_gateway"], mid)
+
     for key, value in m.items():
         if key not in ("id", "name") and key not in out:
             out[key] = value
@@ -89,6 +92,27 @@ def normalize_model(m, *, label: str = "模型") -> dict:
     if len(json.dumps(out, ensure_ascii=False)) > MODEL_MAX_BYTES:
         raise ValueError(f"模型 {mid} 的配置超过 {MODEL_MAX_BYTES} 字节上限")
     return out
+
+
+# 网关侧采样覆盖：仅管理端与网关使用，不写入客户端 opencode.json
+GATEWAY_SAMPLING_FIELDS = (("temperature", 2.0), ("top_p", 1.0))
+
+
+def normalize_gateway_sampling(gw, mid: str) -> dict:
+    """校验模型上的 x_gateway 采样覆盖（网关转发前强制写入请求体）。"""
+    if not isinstance(gw, dict):
+        raise ValueError(f"模型 {mid} 的 x_gateway 必须是对象")
+    norm = {}
+    for key, hi in GATEWAY_SAMPLING_FIELDS:
+        if key not in gw:
+            continue
+        val = gw[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"模型 {mid} 的 x_gateway.{key} 必须是数字")
+        if not 0 <= val <= hi:
+            raise ValueError(f"模型 {mid} 的 x_gateway.{key} 需在 0-{hi:g} 之间")
+        norm[key] = float(val)
+    return norm
 
 
 def valid_iwk_ticket(s: str) -> bool:
@@ -176,6 +200,7 @@ class SettingsIn(BaseModel):
     skills: list[dict] = []
     mcps: list[dict] = []
     global_max_concurrency: int = Field(default=0, ge=0, le=1000)
+    call_retention_days: int = Field(default=0, ge=0, le=3650)
     upstreams: list[dict] = []
 
     @field_validator("upstream_base_url", "gateway_public_url")

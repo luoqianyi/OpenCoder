@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import available_models, enabled_upstreams, get_settings
 from ..config import LAST_ACTIVE_THROTTLE, PREVIEW_MAX_CHARS, STORE_MAX_CHARS
+from ..content import pack_text
 from ..database import SessionLocal
 from ..deps import get_db
 from ..models import ApiCall, Device, User
@@ -20,6 +21,11 @@ from ..security import sha256_hex
 
 router = APIRouter(prefix="/gateway/v1", tags=["gateway"])
 log = logging.getLogger("opencode-admin.gateway")
+
+MIN_MSG_BUDGET = 40          # 单条消息文本预算下限
+MSG_OVERHEAD_RESERVE = 200   # 为 JSON 结构与省略标记预留的字符数
+ERROR_MSG_MAX_CHARS = 2000   # 上游报错内容保留上限
+HEAD_RATIO = 0.6             # 头尾保留截断时开头所占比例
 
 _client = httpx.AsyncClient(
     timeout=httpx.Timeout(connect=10, read=600, write=120, pool=30),
@@ -78,6 +84,17 @@ def _headers_for(up: dict) -> dict:
     return h
 
 
+def _sampling_override(settings: dict, model: str) -> dict:
+    """模型级网关采样覆盖（x_gateway）：转发前强制写入请求体的 temperature / top_p。"""
+    for m in available_models(settings):
+        if m["id"] != model:
+            continue
+        gw = m.get("x_gateway") or {}
+        return {k: float(gw[k]) for k in ("temperature", "top_p")
+                if isinstance(gw.get(k), (int, float)) and not isinstance(gw.get(k), bool)}
+    return {}
+
+
 def _used_tokens(db: Session, user_id: int) -> int:
     """用户累计已消耗 token（用于总量配额）。"""
     return int(db.query(func.coalesce(func.sum(ApiCall.total_tokens), 0))
@@ -111,20 +128,96 @@ def _extract_text(content) -> str:
     return ""
 
 
+def _dumps(obj) -> str:
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(obj)
+
+
+def _clip(text: str, budget: int) -> str:
+    """头尾保留截断：保留开头与结尾，中间省略（结尾常是最终答案或报错）。"""
+    if len(text) <= budget:
+        return text
+    head = max(1, int(budget * HEAD_RATIO))
+    tail = max(1, budget - head)
+    omitted = len(text) - head - tail
+    return text[:head] + f"…[中间省略 {omitted} 字符]…" + text[-tail:]
+
+
+def _trim_content(content, budget: int):
+    """截断单条消息内容；非文本分段（图片/音频等）只保留类型与原长度，避免 base64 撑爆存储。"""
+    if isinstance(content, str):
+        return _clip(content, budget)
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "text":
+                out.append({**p, "text": _clip(str(p.get("text", "")), budget)})
+            elif isinstance(p, dict):
+                out.append({"type": p.get("type", "unknown"),
+                            "…": f"[非文本内容已省略，原长 {len(_dumps(p))} 字符]"})
+            else:
+                out.append(p)
+        return out
+    return content
+
+
+def _trim_messages(messages: list, budget: int) -> list:
+    out = []
+    for m in messages:
+        if isinstance(m, dict) and "content" in m:
+            mm = dict(m)
+            mm["content"] = _trim_content(mm["content"], budget)
+            out.append(mm)
+        else:
+            out.append(m)
+    return out
+
+
+def _shrink_messages(messages: list, limit: int) -> str:
+    """在保持 JSON 结构合法的前提下压缩请求内容。
+
+    先按条均预算截断每条消息文本；仍超限时收紧预算；再超限则只保留最近的若干条消息。
+    """
+    count = max(1, len(messages))
+    budget = max(MIN_MSG_BUDGET, limit // count)
+    trimmed = _trim_messages(messages, budget)
+    store = _dumps(trimmed)
+    while len(store) > limit and budget > MIN_MSG_BUDGET:
+        budget = max(MIN_MSG_BUDGET, budget // 2)
+        trimmed = _trim_messages(messages, budget)
+        store = _dumps(trimmed)
+    if len(store) <= limit:
+        return store
+
+    kept, size = [], 0
+    for m in reversed(trimmed):
+        s = len(_dumps(m))
+        if kept and size + s > limit - MSG_OVERHEAD_RESERVE:
+            break
+        kept.append(m)
+        size += s
+    kept.reverse()
+    omitted = len(trimmed) - len(kept)
+    result = _dumps([{"role": "system",
+                      "content": f"…[已省略较早的 {omitted} 条消息]"}] + kept)
+    if len(result) > limit:
+        result = _clip(result, limit)  # 极端兜底
+    return result
+
+
 def _build_content(messages: list) -> tuple[str, str]:
-    """返回 (列表摘要, 截断存储的完整请求)。"""
+    """返回 (列表摘要, 结构化截断后的完整请求)。"""
     last_user_text = ""
     for m in reversed(messages or []):
         if isinstance(m, dict) and m.get("role") == "user":
             last_user_text = _extract_text(m.get("content"))
             break
     preview = " ".join(last_user_text.split())[:PREVIEW_MAX_CHARS]
-    try:
-        store = json.dumps(messages, ensure_ascii=False)
-    except (TypeError, ValueError):
-        store = str(messages)
+    store = _dumps(messages)
     if len(store) > STORE_MAX_CHARS:
-        store = store[:STORE_MAX_CHARS] + "…[已截断]"
+        store = _shrink_messages(messages, STORE_MAX_CHARS)
     return preview, store
 
 
@@ -156,12 +249,15 @@ def _touch_device(device_id: int) -> None:
 
 def _record_call(*, user_id: int, device_id: int | None, preview: str, content: str,
                  model: str, pt: int, ct: int, estimated: bool, duration_ms: int,
-                 status: str, error_msg: str = "") -> None:
+                 status: str, error_msg: str = "", response: str = "") -> None:
     db = SessionLocal()
     try:
         db.add(ApiCall(
             user_id=user_id, device_id=device_id,
-            request_preview=preview[:PREVIEW_MAX_CHARS], request_content=content,
+            request_preview=preview[:PREVIEW_MAX_CHARS],
+            # 正文压缩存储，读取时解压；响应头尾保留截断
+            request_content=pack_text(content),
+            response_content=pack_text(_clip(response, STORE_MAX_CHARS)),
             model=model[:128],
             prompt_tokens=pt, completion_tokens=ct, total_tokens=pt + ct,
             tokens_estimated=1 if estimated else 0,
@@ -268,6 +364,13 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
         payload = {**payload, "messages": messages}
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
+    # 网关侧采样覆盖：按模型配置强制改写 temperature / top_p（客户端不可调）
+    override = _sampling_override(settings, model)
+    if override:
+        payload = {**payload, **override}
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        log.info("网关采样覆盖: model=%s %s", model, override)
+
     preview, content_store = _build_content(messages)
 
     # 流式请求注入 include_usage 以获取真实 token 用量（上游不支持时回退重试）
@@ -345,26 +448,29 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
             usage, pt, ct, estimated = {}, 0, 0, True
             try:
                 data = json.loads(body)
-                usage = data.get("usage") or {}
             except (ValueError, UnicodeDecodeError):
                 data = {}
+            if isinstance(data, dict):
+                usage = data.get("usage") or {}
+            out_text = ""
+            if isinstance(data, dict):
+                try:
+                    out_text = _extract_text(data.get("choices", [{}])[0]
+                                             .get("message", {}).get("content"))
+                except (IndexError, AttributeError, KeyError, TypeError):
+                    pass
             if isinstance(usage, dict) and usage.get("prompt_tokens") is not None:
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
                 estimated = False
             else:
-                out_text = ""
-                try:
-                    out_text = _extract_text(data.get("choices", [{}])[0]
-                                             .get("message", {}).get("content"))
-                except (IndexError, AttributeError, KeyError):
-                    pass
                 pt, ct = _estimate_tokens(messages, out_text)
             _record_call(user_id=user.id, device_id=device.id, preview=preview,
                          content=content_store, model=model, pt=pt, ct=ct,
-                         estimated=estimated, duration_ms=duration, status="success")
+                         estimated=estimated, duration_ms=duration, status="success",
+                         response=out_text)
         else:
-            err = body[:500].decode("utf-8", "ignore")
+            err = body[:ERROR_MSG_MAX_CHARS].decode("utf-8", "ignore")
             _record_call(user_id=user.id, device_id=device.id, preview=preview,
                          content=content_store, model=model, pt=0, ct=0, estimated=True,
                          duration_ms=duration, status="failed",
@@ -378,7 +484,7 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
         body = await resp.aread()
         await resp.aclose()
         duration = int((time.time() - started) * 1000)
-        err = body[:500].decode("utf-8", "ignore")
+        err = body[:ERROR_MSG_MAX_CHARS].decode("utf-8", "ignore")
         _record_call(user_id=user.id, device_id=device.id, preview=preview,
                      content=content_store, model=model, pt=0, ct=0, estimated=True,
                      duration_ms=duration, status="failed",
@@ -392,13 +498,15 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
     async def stream_gen():
         usage: dict = {}
         collected_chars = 0
+        collected: list[str] = []
+        collected_len = 0
         failed = False
         error_note = ""
         buffer = b""
         try:
             async for chunk in resp.aiter_bytes():
                 buffer += chunk
-                # 尽力解析 SSE 行，捕获 usage 与输出文本长度
+                # 尽力解析 SSE 行，捕获 usage、输出文本长度与输出文本（用于详情回显）
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     line = line.strip()
@@ -419,6 +527,9 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
                             delta = obj["choices"][0].get("delta", {}).get("content")
                             if delta:
                                 collected_chars += len(delta)
+                                if collected_len < STORE_MAX_CHARS:
+                                    collected.append(delta)
+                                    collected_len += len(delta)
                         except (IndexError, KeyError, AttributeError, TypeError):
                             pass
                 yield chunk
@@ -429,11 +540,12 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
             await resp.aclose()
             await _release_slots(user_id)
             duration = int((time.time() - started) * 1000)
+            response_text = "".join(collected)
             if failed:
                 _record_call(user_id=user_id, device_id=device_id, preview=preview,
                              content=content_store, model=model, pt=0, ct=0,
                              estimated=True, duration_ms=duration, status="failed",
-                             error_msg=error_note)
+                             error_msg=error_note, response=response_text)
             else:
                 if usage:
                     pt = int(usage.get("prompt_tokens") or 0)
@@ -444,7 +556,8 @@ async def chat_completions(request: Request, db: Session = Depends(get_db)):
                     estimated = True
                 _record_call(user_id=user_id, device_id=device_id, preview=preview,
                              content=content_store, model=model, pt=pt, ct=ct,
-                             estimated=estimated, duration_ms=duration, status="success")
+                             estimated=estimated, duration_ms=duration, status="success",
+                             response=response_text)
 
     media_type = resp.headers.get("content-type", "text/event-stream")
     return StreamingResponse(stream_gen(), status_code=200, media_type=media_type)

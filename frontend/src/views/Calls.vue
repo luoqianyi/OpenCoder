@@ -94,6 +94,8 @@
         </div>
         <div style="margin-top: 12px; font-weight: 600; font-size: 13px">请求内容：</div>
         <pre class="json-view" style="margin-top: 8px">{{ prettyContent }}</pre>
+        <div style="margin-top: 12px; font-weight: 600; font-size: 13px">响应内容：</div>
+        <pre class="json-view" style="margin-top: 8px">{{ detail.response_content || '(无)' }}</pre>
       </div>
     </el-drawer>
   </div>

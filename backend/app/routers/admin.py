@@ -17,6 +17,7 @@ from ..schemas import (EMAIL_RE, USERNAME_RE, AdminSetPasswordIn, ModelProbeIn, 
                        SettingsIn, UserConcurrencyLimitIn, UserStatusIn, UserTokenLimitIn,
                        valid_iwk_ticket)
 from ..security import hash_password
+from .calls import cleanup_expired
 
 router = APIRouter(prefix="/api/admin", tags=["admin"],
                    dependencies=[Depends(require_admin)])
@@ -427,6 +428,16 @@ def update_settings(body: SettingsIn, request: Request,
     audit(db, user=admin, action="SETTINGS_UPDATE",
           detail="更新系统设置（上游地址/模型/阈值等）", ip=get_client_ip(request))
     return {"ok": True}
+
+
+@router.post("/calls/cleanup")
+def cleanup_calls(request: Request, admin: User = Depends(require_admin),
+                  db: Session = Depends(get_db)):
+    """按保留天数立即清理过期调用明细。"""
+    deleted = cleanup_expired(db)
+    audit(db, user=admin, action="CALLS_CLEANUP",
+          detail=f"清理过期调用明细 {deleted} 条", ip=get_client_ip(request))
+    return {"ok": True, "deleted": deleted}
 
 
 @router.post("/gateway-test")
