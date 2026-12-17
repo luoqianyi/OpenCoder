@@ -23,8 +23,8 @@ CHUNK_SIZE = 256 * 1024
 
 # IDE 插件安装包：mode -> (文件名, 显示名)
 PLUGIN_SPECS = {
-    "vscode": ("opencode-sidecar-0.2.0.vsix", "VS Code 插件"),
-    "idea": ("opencode-plugin-gui-only-26.9.2910.zip", "IDEA 插件"),
+    "vscode": ("sst-dev.opencode-1.0.1.vsix", "VS Code 插件"),
+    "idea": ("OpenCode_UI-1.1.0.zip", "IDEA 插件"),
 }
 PLUGIN_FALLBACK_DIR = PROJECT_ROOT / "downloads" / "opencode-v1.18.31-ide"
 

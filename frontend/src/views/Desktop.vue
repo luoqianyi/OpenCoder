@@ -37,7 +37,10 @@
       <div class="plugin-row">
         <div class="plugin-item">
           <div class="plugin-title">VS Code 插件版</div>
-          <div class="plugin-desc">Sidecar for OpenCode：在 VS Code 侧边栏中使用 OpenCode</div>
+          <div class="plugin-desc">
+            sst-dev.opencode：在 VS Code 中使用 OpenCode<br />
+            推荐版本：VS Code 1.97.2
+          </div>
           <el-button type="primary" plain :icon="Download"
                      :disabled="!info.vscode_plugin.available"
                      @click="downloadPlugin('vscode')">
@@ -48,7 +51,10 @@
         </div>
         <div class="plugin-item">
           <div class="plugin-title">IDEA 插件版</div>
-          <div class="plugin-desc">OpenCode GUI Only：在 IntelliJ IDEA 中使用 OpenCode</div>
+          <div class="plugin-desc">
+            OpenCode UI：在 IntelliJ IDEA 中使用 OpenCode<br />
+            推荐版本：IntelliJ IDEA 2024
+          </div>
           <el-button type="primary" plain :icon="Download"
                      :disabled="!info.idea_plugin.available"
                      @click="downloadPlugin('idea')">
@@ -172,7 +178,7 @@ async function downloadPlugin(mode) {
     return
   }
   const matched = resp.headers.get('X-Device-Matched')
-  const filename = mode === 'vscode' ? 'opencode-sidecar-0.2.0.vsix' : 'opencode-plugin-gui-only-26.9.2910.zip'
+  const filename = mode === 'vscode' ? 'sst-dev.opencode-1.0.1.vsix' : 'OpenCode_UI-1.1.0.zip'
   triggerSave(await resp.blob(), filename)
   if (matched === '0') {
     ElMessage.warning('插件已下载；未检测到已接入的桌面版设备，请先安装 OpenCode 桌面版后再安装插件。')
